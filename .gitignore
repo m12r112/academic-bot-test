@@ -1,0 +1,11 @@
+.env
+.env.*
+data/
+*.sqlite*
+*.log
+__pycache__/
+.venv/
+*.pdf
+*.docx
+*.pptx
+*.xlsx

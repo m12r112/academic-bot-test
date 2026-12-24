@@ -1,2 +1,3 @@
-# academic-bot-test
-Owner-only manual development and PDF/OCR test sessions.
+# Academic Bot Test
+Owner-only, development and personal tests. No payments or production use. Run Actions > Academic Bot Test (manual) > Run workflow > validate or run-bot. A job is capped at 120 minutes including setup; cancel from the run page. No schedules. Do not run local polling with the same Telegram token at the same time. Use a separate test bot if possible. Only upload non-sensitive synthetic test documents; Google free tier is not for confidential data. New jobs use fresh runners; requests, files, and history are not transferred or kept after a session. Do not run a new session while an old request remains ambiguous.
+Required Actions repository secrets: TELEGRAM_BOT_TOKEN, GEMINI_API_KEY, GEMINI_TRANSLATION_MODEL, GEMINI_OCR_MODEL, OWNER_TELEGRAM_ID. Optional secret: SUPPORT_WHATSAPP. Optional repository variables: STANDARD_IQD_PER_PAGE, URGENT_IQD_PER_PAGE, OCR_IQD_PER_PAGE, EST_SECONDS_PER_TRANSLATED_PAGE, EST_SECONDS_PER_OCR_PAGE.

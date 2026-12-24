@@ -1,0 +1,50 @@
+name: Academic Bot Test (manual)
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        description: Validate locally or start personal test bot
+        options:
+          - validate
+          - run-bot
+        default: validate
+permissions:
+  contents: read
+concurrency:
+  group: academic-bot-personal-test
+  cancel-in-progress: false
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install runtime
+        run: |
+          python -m pip install -r requirements.txt
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libreoffice-writer libreoffice-calc libreoffice-impress fonts-dejavu fonts-noto-core fonts-liberation
+          command -v google-chrome || command -v chromium || command -v chromium-browser
+      - name: Offline smoke test
+        run: python cloud_smoke_test.py
+      - name: Start owner-only test
+        if: inputs.mode == 'run-bot'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_TRANSLATION_MODEL: ${{ secrets.GEMINI_TRANSLATION_MODEL }}
+          GEMINI_OCR_MODEL: ${{ secrets.GEMINI_OCR_MODEL }}
+          OWNER_TELEGRAM_ID: ${{ secrets.OWNER_TELEGRAM_ID }}
+          SUPPORT_WHATSAPP: ${{ secrets.SUPPORT_WHATSAPP }}
+          STANDARD_IQD_PER_PAGE: ${{ vars.STANDARD_IQD_PER_PAGE }}
+          URGENT_IQD_PER_PAGE: ${{ vars.URGENT_IQD_PER_PAGE }}
+          OCR_IQD_PER_PAGE: ${{ vars.OCR_IQD_PER_PAGE }}
+          EST_SECONDS_PER_TRANSLATED_PAGE: ${{ vars.EST_SECONDS_PER_TRANSLATED_PAGE }}
+          EST_SECONDS_PER_OCR_PAGE: ${{ vars.EST_SECONDS_PER_OCR_PAGE }}
+        run: python cloud_run.py

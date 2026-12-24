@@ -1,0 +1,6 @@
+python-telegram-bot
+python-dotenv
+google-genai
+PyMuPDF
+python-docx
+bleach[css]==6.4.0

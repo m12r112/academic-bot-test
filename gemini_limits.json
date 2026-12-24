@@ -1,0 +1,5 @@
+{
+  "minimum_seconds_between_requests": 30,
+  "max_attempts_in_24_hours": 27,
+  "disable_local_daily_cap": true
+}
