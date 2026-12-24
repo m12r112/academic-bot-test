@@ -30,4 +30,34 @@ with tempfile.TemporaryDirectory() as d:
         export_pdf(d/"office.docx",d/"office.pdf")
         with pdf.open(d/"office.pdf") as out:
             assert "Office smoke test" in out[0].get_text()
+
+# Regression guard: retain usage report on both delivery and error paths.
+# Extract only pure functions from bot.py; importing bot would load runtime settings.
+from token_usage import record_usage
+import csv, json, re
+bot_tree=ast.parse(Path("bot.py").read_text(encoding="utf-8"))
+funcs={n.name:n for n in bot_tree.body if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef))}
+process=funcs["process"]
+assert any(isinstance(k,ast.keyword) and k.arg=="caption"
+           and isinstance(k.value,ast.Call) and isinstance(k.value.func,ast.Name)
+           and k.value.func.id=="token_report" for k in ast.walk(process))
+assert any(isinstance(n,ast.Call) and isinstance(n.func,ast.Name) and n.func.id=="token_report"
+           and any(k.arg=="interrupted" and isinstance(k.value,ast.Constant) and k.value.value is True
+                   for k in n.keywords) for n in ast.walk(process))
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    ns={"DATA":d,"csv":csv,"json":json,"re":re}
+    exec(compile(ast.Module(body=[funcs["token_report"],funcs["recover_translation_pages"]],type_ignores=[]),
+                 "bot-smoke","exec"),ns)
+    job={"id":"synthetic","mode":"translate","pages":(2,[]),"dir":d}
+    record_usage(d/"token_usage.csv",job["id"],"translation","gemini-helium",1,
+                 {"total_input_tokens":1000,"total_output_tokens":2000,"total_thought_tokens":1000,"total_tokens":4000},2)
+    assert "4,000" in ns["token_report"](job) and "$0.02400" in ns["token_report"](job)
+    assert "4,000" in ns["token_report"](job,interrupted=True)
+    with pdf.open() as source:
+        for text in ("Heat transfer","Thermal equilibrium"):
+            source.new_page().insert_text((72,80),text,fontsize=18)
+        raw='{"pages":{"1":{"text":{"1":"انتقال الحرارة"},"figures":{}},"2":{"text":{"1":"unfinished'
+        assert set(ns["recover_translation_pages"](raw,source,True))=={1}
+
 print("OFFLINE_SMOKE_PASS")
