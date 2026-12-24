@@ -283,7 +283,7 @@ def render(raw,original,indices,destination):
                             validate_page(one[0],wanted)
                         except ValueError as e:
                             last=str(e)
-                            if last!="OCR HTML page count changed":
+                            if last!="OCR PDF text integrity failed":
                                 raise
                             continue
                         combined.insert_pdf(one)
