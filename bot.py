@@ -431,7 +431,7 @@ def perform_ocr(j, pages):
                 clean.save(temp_processed,garbage=4,deflate=True)
     temp_processed.replace(processed)
     temp.replace(dest)
-    for name in ("translation-result.json","translation.docx","translation.pdf","translation-html.pdf","translation-partial.json"):
+    for name in ("translation-result.json","translation.docx","translation.pdf","translation-html.pdf","translation-partial.json","translation-model-response.json","translation-repair-response.json"):
         (j["dir"]/name).unlink(missing_ok=True)
 
 
@@ -514,6 +514,32 @@ def perform_translation(j, suffix):
         from pdf_preservation import _wire
         checkpoint=j["dir"]/"translation-partial.json"
         fingerprint=hashlib.sha256(contents).hexdigest()
+        main_cache=j["dir"]/"translation-model-response.json"
+        repair_cache=j["dir"]/"translation-repair-response.json"
+        def request(pages=None):
+            # Commit each completed reply before validation or rendering. A
+            # retry may reuse it only for the identical source and page scope.
+            path=main_cache if pages is None else repair_cache
+            scope=None if pages is None else list(pages)
+            if path.exists():
+                cached=json.loads(path.read_text(encoding="utf-8"))
+                if cached.get("fingerprint")==fingerprint and cached.get("pages")==scope:
+                    response=cached["response"]
+                    if not isinstance(response,str):
+                        raise ValueError("invalid saved model reply")
+                    j["reused_translation_reply"]=True
+                    return response
+            j["failure_phase"]="gemini_translation"
+            response=model_request(j,contents,"translate",count,**({} if pages is None else {"repair_pages":pages}))
+            staged=path.with_suffix(".next")
+            staged.write_text(json.dumps({"fingerprint":fingerprint,"pages":scope,"response":response},ensure_ascii=False),encoding="utf-8")
+            staged.replace(path)
+            return response
+        def invalidate_bad_repair(error):
+            # Content failures need a new correction only on an explicit
+            # retry. Local print failures retain the complete cached reply.
+            if str(error) in {"content_missing","html_incomplete","html_page","image_missing","running_margin"}:
+                repair_cache.unlink(missing_ok=True)
         def recover(raw, document_json):
             with pdf.open(source) as doc:
                 return recover_translation_pages(raw,doc,document_json)
@@ -535,7 +561,7 @@ def perform_translation(j, suffix):
         j["failure_phase"]="gemini_translation"
         if not partial:
             try:
-                response=model_request(j,contents,"translate",count)
+                response=request()
             except ModelIncomplete as error:
                 if not error.raw or j.get("background_trial"):
                     raise
@@ -548,20 +574,29 @@ def perform_translation(j, suffix):
             base=_wire([partial.get(i,"") for i in range(1,count+1)])
             if missing:
                 try:
-                    corrected=model_request(j,contents,"translate",count,repair_pages=missing)
+                    corrected=request(missing)
                 except ModelIncomplete as error:
                     if error.raw:
                         partial.update({i:part for i,part in recover(error.raw,error.document_json).items() if i in missing})
                         save_partial(partial)
                     raise
-                response=merge_translation_repair(base,corrected,count,missing)
+                j["failure_phase"]="pdf_render"
+                try:
+                    response=merge_translation_repair(base,corrected,count,missing)
+                except PilotFailure as error:
+                    invalidate_bad_repair(error)
+                    raise
             else:
                 response=base
             try:
                 render(response)
             except PilotFailure as error:
-                bad=set(getattr(error,"pages",()) or range(1,count+1))
-                save_partial({i:part for i,part in recover(response,False).items() if i not in bad})
+                invalidate_bad_repair(error)
+                if str(error) in {"content_missing","html_incomplete","html_page","image_missing","running_margin"}:
+                    bad=set(getattr(error,"pages",()) or range(1,count+1))
+                    save_partial({i:part for i,part in recover(response,False).items() if i not in bad})
+                # On local rendering failure retain both the original partial
+                # checkpoint and any completed correction for the next retry.
                 raise
             temporary.replace(destination)
             checkpoint.unlink(missing_ok=True)
@@ -580,7 +615,7 @@ def perform_translation(j, suffix):
                 pass
             j["failure_phase"]="gemini_translation"
             try:
-                corrected=model_request(j,contents,"translate",count,repair_pages=pages)
+                corrected=request(pages)
             except ModelIncomplete as partial_error:
                 if partial_error.raw and not j.get("background_trial"):
                     retained={i:part for i,part in recover(response,False).items() if i not in pages}
@@ -591,6 +626,7 @@ def perform_translation(j, suffix):
             try:
                 render(merge_translation_repair(response,corrected,count,pages))
             except PilotFailure as final_error:
+                invalidate_bad_repair(final_error)
                 j["translation_repair_failed"]=True
                 raise final_error
         temporary.replace(destination)
@@ -685,6 +721,8 @@ def token_report(j, *, interrupted=False):
             lines.append(f"ردود Gemini الناقصة المسجّلة: {incomplete}")
     except (OSError,ValueError,KeyError):
         pass
+    if j.get("reused_translation_reply"):
+        lines.append("استُخدم رد Gemini محفوظ محليًا دون إعادة طلبه.")
     if interrupted:
         lines.append("الطلب لم يكتمل؛ الاستهلاك الذي لم يرجع به رد Google غير محسوب.")
     else:
@@ -696,6 +734,7 @@ async def process(bot, j, kind, suffix=None, single=None):
     is_ocr = kind == "ocr"
     before = "review" if single is not None else ("quote" if is_ocr or not j["pages"][1] else "review")
     j["stage"] = "busy"
+    j.pop("reused_translation_reply",None)
     persist(j, "قيد المعالجة")
     msg = None
     gen = None
@@ -834,6 +873,9 @@ async def process(bot, j, kind, suffix=None, single=None):
             safe_phase=diagnostic["phase"]
             safe_reason=("MODEL_INCOMPLETE" if str(error)=="model response was not complete" else safe_type)
             notice=f"الطلب ما اكتمل{detail}. الملف محفوظ؛ جرّب من زر إعادة المحاولة.\nرمز التشخيص: {safe_phase} / {safe_reason}"
+        if not is_ocr and ((j["dir"]/"translation-model-response.json").is_file()
+                           or (j["dir"]/"translation-partial.json").is_file()):
+            notice+="\nرد الترجمة السابق محفوظ؛ عند الاستئناف نبدأ بفحصه محليًا ونطلب التصحيح فقط إذا لزم."
         model_info=diagnostic.get("model_result")
         if model_info:
             codes=", ".join(model_info["codes"]) or "لا رمز إضافي من Google"
