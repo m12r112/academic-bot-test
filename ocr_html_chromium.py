@@ -50,6 +50,93 @@ def _crop_scale(rect, max_pixels=1600.0, min_scale=1.5, max_scale=3.0):
     """Choose local crop resolution dynamically: sharper for small figures, bounded for large ones."""
     max_dim = max(rect.width, rect.height, 1.0)
     return min(max_scale, max(min_scale, max_pixels / max_dim))
+def _refine_crop_rect(page, rect):
+    """Auto-snap crop edges outward locally when a boundary cuts through active ink."""
+    page_rect = page.rect
+    search_pad = min(20.0, max(8.0, max(rect.width, rect.height) * 0.14))
+    win = pdf.Rect(
+        max(page_rect.x0, rect.x0 - search_pad),
+        max(page_rect.y0, rect.y0 - search_pad),
+        min(page_rect.x1, rect.x1 + search_pad),
+        min(page_rect.y1, rect.y1 + search_pad),
+    )
+    if win.is_empty or win.width < 4 or win.height < 4:
+        return rect
+    probe_scale = min(1.5, max(0.5, 400.0 / max(win.width, win.height, 1.0)))
+    pix = page.get_pixmap(matrix=pdf.Matrix(probe_scale, probe_scale), clip=win, colorspace=pdf.csGRAY, alpha=False)
+    w_px, h_px = pix.width, pix.height
+    samples = pix.samples
+    if w_px < 4 or h_px < 4 or len(samples) != w_px * h_px:
+        return rect
+    # Adaptive 90th-percentile background brightness handles off-white/gray scans.
+    hist = [0] * 256
+    for v in samples:
+        hist[v] += 1
+    target = int(w_px * h_px * 0.90)
+    acc = 0
+    bg = 255
+    for val, cnt in enumerate(hist):
+        acc += cnt
+        if acc >= target:
+            bg = val
+            break
+    if bg < 160:
+        return rect
+    ink = max(0, bg - 38)
+    cur_x0 = max(0, min(w_px - 1, int(round((rect.x0 - win.x0) * w_px / win.width))))
+    cur_y0 = max(0, min(h_px - 1, int(round((rect.y0 - win.y0) * h_px / win.height))))
+    cur_x1 = max(cur_x0 + 1, min(w_px, int(round((rect.x1 - win.x0) * w_px / win.width))))
+    cur_y1 = max(cur_y0 + 1, min(h_px, int(round((rect.y1 - win.y0) * h_px / win.height))))
+    def is_row_empty(y, x0, x1):
+        span = max(1, x1 - x0)
+        off = y * w_px
+        dark = sum(1 for x in range(x0, x1) if samples[off + x] < ink)
+        return dark <= max(1, int(span * 0.008))
+    def is_col_empty(x, y0, y1):
+        span = max(1, y1 - y0)
+        dark = sum(1 for y in range(y0, y1) if samples[y * w_px + x] < ink)
+        return dark <= max(1, int(span * 0.008))
+    def snap_start(cur, is_empty, max_expand):
+        if cur <= 0 or is_empty(cur):
+            return cur
+        empty_run = 0
+        best = cur
+        stop = max(0, cur - max_expand)
+        for pos in range(cur - 1, stop - 1, -1):
+            if is_empty(pos):
+                empty_run += 1
+                if empty_run >= 2:
+                    return pos + 1
+            else:
+                empty_run = 0
+                best = pos
+        return best
+    def snap_end(cur, limit_max, is_empty, max_expand):
+        if cur >= limit_max or is_empty(cur - 1):
+            return cur
+        empty_run = 0
+        best = cur
+        stop = min(limit_max, cur + max_expand)
+        for pos in range(cur, stop):
+            if is_empty(pos):
+                empty_run += 1
+                if empty_run >= 2:
+                    return pos - 1
+            else:
+                empty_run = 0
+                best = pos + 1
+        return best
+    max_exp = max(4, int(14 * probe_scale))
+    y0 = snap_start(cur_y0, lambda y: is_row_empty(y, cur_x0, cur_x1), max_exp)
+    y1 = snap_end(cur_y1, h_px, lambda y: is_row_empty(y, cur_x0, cur_x1), max_exp)
+    x0 = snap_start(cur_x0, lambda x: is_col_empty(x, y0, y1), max_exp)
+    x1 = snap_end(cur_x1, w_px, lambda x: is_col_empty(x, y0, y1), max_exp)
+    pad = max(1, int(round(2.5 * probe_scale)))
+    nx0, ny0 = max(0, x0 - pad), max(0, y0 - pad)
+    nx1, ny1 = min(w_px, x1 + pad), min(h_px, y1 + pad)
+    sx, sy = win.width / w_px, win.height / h_px
+    refined = pdf.Rect(win.x0 + nx0 * sx, win.y0 + ny0 * sy, win.x0 + nx1 * sx, win.y0 + ny1 * sy) & page_rect
+    return rect if refined.is_empty else refined
 def _compact(t):
     return ''.join(c for c in normalize('NFKC',t) if not c.isspace() and c not in "\u200b\u200e\u200f\ufeff")
 def _text_integrity(page,expected,actual):
@@ -127,7 +214,8 @@ def render(raw,original,indices,destination):
                 page,x0,y0,x1,y1=map(int,box.groups())
                 if page!=i+1 or not(0<=x0<x1<=1000 and 0<=y0<y1<=1000) or (x1-x0)*(y1-y0)>850000:
                     raise ValueError("OCR invalid crop")
-                r=pdf.Rect(p.rect.x0+w*x0/1000,p.rect.y0+h*y0/1000,p.rect.x0+w*x1/1000,p.rect.y0+h*y1/1000)
+                raw_rect=pdf.Rect(p.rect.x0+w*x0/1000,p.rect.y0+h*y0/1000,p.rect.x0+w*x1/1000,p.rect.y0+h*y1/1000)
+                r=_refine_crop_rect(p,raw_rect)
                 scale=_crop_scale(r)
                 png=p.get_pixmap(matrix=pdf.Matrix(scale,scale),clip=r,alpha=False).tobytes("png")
                 img_count+=1
@@ -195,7 +283,7 @@ def render(raw,original,indices,destination):
                             validate_page(one[0],wanted)
                         except ValueError as e:
                             last=str(e)
-                            if last!="OCR PDF text integrity failed":
+                            if last!="OCR HTML page count changed":
                                 raise
                             continue
                         combined.insert_pdf(one)
