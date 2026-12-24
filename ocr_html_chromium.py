@@ -20,6 +20,11 @@ CROP=re.compile(r'academic-crop-(\d+)-(\d+)-(\d+)-(\d+)-(\d+)')
 TAGS=set("section p br h1 h2 h3 h4 h5 h6 table thead tbody tfoot tr td th img figure figcaption ol ul li strong b em i u sub sup div span hr caption colgroup col dl dt dd small mark s pre code blockquote".split())
 ATTRS=set("style dir lang class id data-page rowspan colspan span src alt width height title scope start value type align valign bgcolor border cellpadding cellspacing".split())
 class _PassiveDocument(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.text=[]
+    def handle_data(self,data):
+        self.text.append(data)
     def handle_starttag(self,tag,attrs):
         if tag not in TAGS:
             raise ValueError("OCR HTML contains unsupported active markup")
@@ -124,27 +129,76 @@ def render(raw,original,indices,destination):
                 return tag[:sm.start(2)]+"data:image/png;base64,"+base64.b64encode(png).decode("ascii")+tag[sm.end(2):]
             safe=re.sub(r'<img\b[^>]*>',crop,safe,flags=re.I)
             # Text checks use individually ordered blocks and tolerate wrapping/spacing.
-            plain=unescape(re.sub(r'<[^>]*>',' ',safe))
+            plain=' '.join(parser.text)
             words=_compact(plain)
             if not words: raise ValueError("OCR page has no editable text")
             expected.append((words,img_count,w,h))
             styles.append(f"@page scan{j} {{size:{w}pt {h}pt;margin:0}} .scan{j} {{page:scan{j};break-before:page;display:flow-root;zoom:{zoom};width:{logical}px;}}")
             chunks.append(f'<div class="scan{j}">'+safe+'</div>')
     csp="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none'; font-src 'none'"
-    doc='<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="'+csp+'"><style>body{margin:0} *{print-color-adjust:exact;-webkit-print-color-adjust:exact} '+''.join(styles)+'</style></head><body>'+''.join(chunks)+'</body></html>'
+    def make_doc(css,parts):
+        return '<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="'+csp+'"><style>body{margin:0} *{print-color-adjust:exact;-webkit-print-color-adjust:exact} '+''.join(css)+'</style></head><body>'+''.join(parts)+'</body></html>'
     dest=Path(destination)
+    def validate_page(p,wanted):
+        words,images,w,h=wanted
+        actual=_compact(p.get_text())
+        if not actual or not _text_integrity(p,words,actual):
+            raise ValueError("OCR PDF text integrity failed")
+        if images and not p.get_images():
+            raise ValueError("OCR PDF figure missing")
+        if abs(p.rect.width-w)>2 or abs(p.rect.height-h)>2:
+            raise ValueError("OCR PDF page dimensions changed")
     with tempfile.TemporaryDirectory(prefix="academic-ocr-print-") as td:
-        d=Path(td); source=d/"document.html"; printed=d/"document.pdf"
-        source.write_text(doc,encoding="utf-8")
-        cmd=[str(_browser()),"--headless","--disable-gpu","--disable-background-networking","--disable-component-update","--proxy-server=http://127.0.0.1:9","--proxy-bypass-list=<-loopback>","--disable-extensions","--no-first-run","--no-default-browser-check","--disable-sync","--no-pdf-header-footer","--user-data-dir="+str(d/"profile"),"--print-to-pdf="+str(printed),source.as_uri()]
-        proc=subprocess.run(cmd,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=90,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
-        if proc.returncode or not printed.is_file(): raise ValueError("Chromium PDF print failed")
+        d=Path(td)
+        counter=0
+        def print_pdf(css,parts):
+            nonlocal counter
+            counter+=1
+            source=d/f"document-{counter}.html"; printed=d/f"document-{counter}.pdf"
+            source.write_text(make_doc(css,parts),encoding="utf-8")
+            cmd=[str(_browser()),"--headless","--disable-gpu","--disable-background-networking","--disable-component-update","--proxy-server=http://127.0.0.1:9","--proxy-bypass-list=<-loopback>","--disable-extensions","--no-first-run","--no-default-browser-check","--disable-sync","--no-pdf-header-footer","--user-data-dir="+str(d/f"profile-{counter}"),"--print-to-pdf="+str(printed),source.as_uri()]
+            proc=subprocess.run(cmd,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=90,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+            if proc.returncode or not printed.is_file():
+                raise ValueError("Chromium PDF print failed")
+            return printed
+        printed=print_pdf(styles,chunks)
         with pdf.open(printed) as check:
-            if len(check)!=len(expected): raise ValueError("OCR HTML page count changed")
-            for p,(words,images,w,h) in zip(check,expected):
-                actual=_compact(p.get_text())
-                if not actual or not _text_integrity(p,words,actual):
-                    raise ValueError("OCR PDF text integrity failed")
-                if images and not p.get_images(): raise ValueError("OCR PDF figure missing")
-                if abs(p.rect.width-w)>2 or abs(p.rect.height-h)>2: raise ValueError("OCR PDF page dimensions changed")
-        dest.write_bytes(printed.read_bytes())
+            if len(check)==len(expected):
+                try:
+                    for p,wanted in zip(check,expected):
+                        validate_page(p,wanted)
+                except ValueError as e:
+                    if str(e)!="OCR PDF text integrity failed":
+                        raise
+                else:
+                    dest.write_bytes(printed.read_bytes())
+                    return
+        # Reprint only the individual source sections, preserving every style
+        # property. If a dense section spills, reduce its zoom uniformly.
+        # This is local rendering of the cached HTML, not a new model request.
+        with pdf.open() as combined:
+            for j,wanted in enumerate(expected):
+                last="OCR HTML page count changed"
+                for factor in (1.0,0.92,0.82,0.72):
+                    css=re.sub(r"zoom:([0-9.]+);",lambda m:f"zoom:{float(m.group(1))*factor};",styles[j])
+                    page_pdf=print_pdf([css],[chunks[j]])
+                    with pdf.open(page_pdf) as one:
+                        if len(one)!=1:
+                            last="OCR HTML page count changed"
+                            continue
+                        try:
+                            validate_page(one[0],wanted)
+                        except ValueError as e:
+                            last=str(e)
+                            if last!="OCR PDF text integrity failed":
+                                raise
+                            continue
+                        combined.insert_pdf(one)
+                        break
+                else:
+                    raise ValueError(last)
+            if len(combined)!=len(expected):
+                raise ValueError("OCR HTML page count changed")
+            for p,wanted in zip(combined,expected):
+                validate_page(p,wanted)
+            combined.save(dest)

@@ -548,7 +548,28 @@ async def process(bot, j, kind, suffix=None, single=None):
                     "الملف محفوظ للمراجعة.")
             rows=[[("الدعم لهذا الطلب","help")]]
         elif diagnostic["phase"]=="ocr_render":
-            notice=f"وصل HTML من Google، لكن فشل فحص PDF. الطلب #{j['id']} محفوظ للمراجعة. ما أعدنا الإرسال."
+            # Only allow fixed diagnostic codes; never print arbitrary exception text.
+            reasons={
+                "OCR HTML incomplete":"HTML_INCOMPLETE",
+                "OCR main missing":"HTML_MAIN_MISSING",
+                "OCR section map incomplete":"HTML_SECTION_MAP",
+                "OCR HTML contains unsupported active markup":"HTML_UNSUPPORTED_MARKUP",
+                "OCR HTML contains unsupported resource or attribute":"HTML_UNSUPPORTED_ATTRIBUTE",
+                "OCR HTML CSS contains external resource":"HTML_EXTERNAL_RESOURCE",
+                "OCR HTML contains unexpected declaration":"HTML_DECLARATION",
+                "OCR HTML contains unexpected processing instruction":"HTML_PROCESSING_INSTRUCTION",
+                "OCR image crop missing":"IMAGE_REFERENCE_MISSING",
+                "OCR invalid crop":"IMAGE_CROP_INVALID",
+                "OCR page has no editable text":"NO_EDITABLE_TEXT",
+                "Chromium not installed":"BROWSER_MISSING",
+                "Chromium PDF print failed":"BROWSER_PRINT",
+                "OCR HTML page count changed":"PDF_PAGE_COUNT",
+                "OCR PDF text integrity failed":"PDF_TEXT_INTEGRITY",
+                "OCR PDF figure missing":"PDF_FIGURE_MISSING",
+                "OCR PDF page dimensions changed":"PDF_PAGE_SIZE",
+            }
+            reason=reasons.get(str(error),"RENDER_TIMEOUT" if type(error).__name__=="TimeoutExpired" else "RENDER_UNKNOWN")
+            notice=f"وصل HTML من Google، لكن فشل فحص PDF. الطلب #{j['id']} محفوظ للمراجعة. ما أعدنا الإرسال.\nرمز التشخيص: {reason}"
             rows=[[("الدعم","help")]]
         elif support_review:
             reason=("انقطع الاتصال قبل وصول نتيجة المعالجة"
