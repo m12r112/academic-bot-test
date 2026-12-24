@@ -252,7 +252,10 @@ even when empty. For an image with English labels, put one record for each label
 in an array under its image ID in figures. A label record has text (the Arabic),
 box (original label bounds), and an optional target (adjacent empty bounds).
 Use figure-relative 0-1000 integer coordinates [x0,y0,x1,y1]. Include the Arabic
-label text even if no safe box exists. Do not invent labels for unlabeled images.
+label text even if no safe box exists. Place each label's target on whichever of
+the four sides around the original label (above, below, right, or left) has clean
+empty space without covering lines, symbols, or other labels. Do not invent labels
+for unlabeled images.
 No code fences, explanation, or markdown outside the JSON.
 """+"\n".join(rows)
 
@@ -689,8 +692,7 @@ have an empty section; no meaning can be silently dropped.
 
 For an actual figure with Arabic additions, use its verified ID as its img src.
 Use a single-quoted data-academic-ar-labels attribute with a JSON array of
-objects containing "box" (the English label bounds), "target" (an empty box
-beside or below it), and "text" (Arabic translation). Boxes are relative to
+objects containing "box" (the English label bounds), "target" (an empty box on any of the four sides around it: above, below, right, or left), and "text" (Arabic translation). Boxes are relative to
 that figure from 0 to 1000. Keep the English label visible; Arabic is smaller.
 If there is no space, provide the label pairs under the figure instead. For
 vector diagrams not in the index, use src="academic-crop-P-X0-Y0-X1-Y1" with
@@ -802,23 +804,58 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures):
     height=max(480,base.rect.height)
     page=None
     y=24
+    def _fits_single_line(html, avail_w):
+        if avail_w < 60:
+            return None
+        # Compare height at wide single-line width vs target width;
+        # reject if even one character wraps onto a second line.
+        more_ref, filled_ref = _pair_story(html, archive).place(pdf.Rect(0, 0, max(avail_w, 2000), 200))
+        if more_ref or filled_ref[3] > 32:
+            return None
+        more_fit, filled_fit = _pair_story(html, archive).place(pdf.Rect(0, 0, avail_w, 200))
+        if more_fit or filled_fit[3] > filled_ref[3] + 2:
+            return None
+        return max(21, filled_fit[3] + 4)
+
     def place(clip,html,label_image=None):
         nonlocal page,y
         width=w-48
+        scale=min(1,width/clip.width)
+        photo_w=clip.width*scale
+        photo_h=clip.height*scale
+        x=min(max(24,clip.x0),w-24-photo_w)
+        # Put Arabic opposite (to the right of) English only when the entire
+        # translation fits on ONE single line with zero wrapping.
+        side_gap=10
+        avail_w=(w-24)-(x+photo_w+side_gap)
+        side_h=(None if (label_image or photo_h>36) else _fits_single_line(html,avail_w))
+        if side_h is not None:
+            size=max(photo_h,side_h)+10
+            if size>1800:
+                raise PilotFailure("pdf_overflow")
+            if page is None or y+size>page.rect.height-24:
+                page=out.new_page(width=w,height=max(height,48+size))
+                y=24
+            rect=pdf.Rect(x,y,x+photo_w,y+photo_h)
+            page.show_pdf_page(rect,source,base.number,clip=clip)
+            tx0=x+photo_w+side_gap
+            spare,_=page.insert_htmlbox(pdf.Rect(tx0,y,w-24,y+side_h),
+                                       _pair_story(html,archive),scale_low=1)
+            if spare<0:
+                raise PilotFailure("pdf_integrity")
+            y+=size
+            return
         more,filled=_pair_story(html,archive).place(pdf.Rect(0,0,width-4,1000))
         if more:
             raise PilotFailure("pdf_overflow")
-        scale=min(1,width/clip.width)
         text_h=max(21,filled[3]+5)
-        photo_h=clip.height*scale
         size=photo_h+text_h+12
         if size>1800:
             raise PilotFailure("pdf_overflow")
         if page is None or y+size>page.rect.height-24:
             page=out.new_page(width=w,height=max(height,48+size))
             y=24
-        x=min(max(24,clip.x0),w-24-clip.width*scale)
-        rect=pdf.Rect(x,y,x+clip.width*scale,y+photo_h)
+        rect=pdf.Rect(x,y,x+photo_w,y+photo_h)
         if label_image:
             page.insert_image(rect,stream=label_image,keep_proportion=False)
         else:
@@ -898,7 +935,6 @@ def render_preserved_translation(raw,source_path,destination,count,*,original_pa
                 if placed:
                     arabic_found=arabic_found or bool(ARABIC.search(_text(part)))
                     continue
-            output.insert_pdf(original,from_page=i-1,to_page=i-1)
             if strict_pairs and _paired_continuation(output,source,source[i-1],part,archive,
                     lambda fragment: _part_html(fragment,source,i,archive,registered,figures),
                     figures.get(i,())):
@@ -906,6 +942,7 @@ def render_preserved_translation(raw,source_path,destination,count,*,original_pa
                 if len(output)>max(8,8*count):
                     raise PilotFailure("pdf_overflow")
                 continue
+            output.insert_pdf(original,from_page=i-1,to_page=i-1)
             clean=_part_html(part,source,i,archive,registered,figures)
             clean=re.sub(r' style="([^"]*)"',lambda m:' style="'+
                          re.sub(r"(?:^|;)\s*text-align\s*:\s*(?:right|left)\s*(?=;|$)", "",m[1],flags=re.I)+'"',clean)
