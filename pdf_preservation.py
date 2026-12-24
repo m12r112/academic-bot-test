@@ -1,3 +1,4 @@
+
 """Lay a translation next to a native PDF page without rebuilding that page."""
 from io import BytesIO
 import json
@@ -65,10 +66,82 @@ def _paired_panel(page):
     return (panel,bands) if bands else (None,[])
 
 
+def _norm_chrome(text):
+    cleaned=re.sub(r"\s+"," ",text).strip().lower()
+    cleaned=re.sub(r"\b\d+\b","#",cleaned)
+    return cleaned
+
+
+def _running_chrome(doc):
+    """Detect running headers/footers repeated across pages in top/bottom margins."""
+    if doc is None or len(doc)<2:
+        return frozenset()
+    counts={}
+    threshold=max(2,(len(doc)+1)//2)
+    for pg in doc:
+        h=pg.rect.height
+        seen=set()
+        for block in pg.get_text("dict",flags=pdf.TEXTFLAGS_TEXT)["blocks"]:
+            for line in block.get("lines",[]):
+                r=pdf.Rect(line["bbox"])&pg.rect
+                t="".join(x["text"] for x in line["spans"]).strip()
+                if r.is_empty or not t:
+                    continue
+                if r.y1<=h*.22:
+                    zone="top"
+                elif r.y0>=h*.86:
+                    zone="bottom"
+                else:
+                    continue
+                key=(zone,_norm_chrome(t))
+                if key[1] and key not in seen:
+                    seen.add(key)
+                    counts[key]=counts.get(key,0)+1
+    return frozenset(k for k,v in counts.items() if v>=threshold)
+
+
+def _merge_same_line(rows):
+    """Join word/span fragments that share the same visual baseline."""
+    if not rows:
+        return []
+    ordered=sorted(rows,key=lambda v:(v[0].y0,v[0].x0))
+    groups=[]
+    for r,t in ordered:
+        cy=(r.y0+r.y1)/2
+        placed=False
+        for g in reversed(groups):
+            gr=g[0][0]
+            gcy=(gr.y0+gr.y1)/2
+            min_h=max(1.0,min(r.height,gr.height))
+            overlap=min(r.y1,gr.y1)-max(r.y0,gr.y0)
+            if abs(cy-gcy)<=max(3.5,min_h*.45) or overlap>=min_h*.45:
+                g.append((r,t))
+                placed=True
+                break
+            if r.y0>gr.y1+6:
+                break
+        if not placed:
+            groups.append([(r,t)])
+    merged=[]
+    for g in groups:
+        g.sort(key=lambda v:v[0].x0)
+        rect=pdf.Rect(g[0][0])
+        parts=[g[0][1]]
+        for r,t in g[1:]:
+            rect|=r
+            parts.append(t)
+        text=re.sub(r"\s+"," "," ".join(parts)).strip()
+        if text:
+            merged.append((rect,text))
+    merged.sort(key=lambda v:(v[0].y0,v[0].x0))
+    return merged
+
+
 def _generic_bands(page):
     """Stable source anchors even when there is no recognized white panel."""
     rows=[]
     w,h=page.rect.width,page.rect.height
+    chrome=_running_chrome(getattr(page,"parent",None))
     for block in page.get_text("dict",flags=pdf.TEXTFLAGS_TEXT)["blocks"]:
         for line in block.get("lines",[]):
             r=pdf.Rect(line["bbox"])&page.rect
@@ -77,6 +150,10 @@ def _generic_bands(page):
                 continue
             if (r.y0>h*.87 or r.y1<h*.1) and t.isdecimal():
                 continue
+            if chrome:
+                zone="top" if r.y1<=h*.22 else ("bottom" if r.y0>=h*.86 else None)
+                if zone and (zone,_norm_chrome(t)) in chrome:
+                    continue
             rows.append((r,t))
     rows.sort(key=lambda v:(v[0].y0,v[0].x0))
     # Prefer reading one column before the other when a real gutter separates them.
@@ -85,8 +162,8 @@ def _generic_bands(page):
     spanning=[v for v in rows if v not in left and v not in right]
     if len(left)>=3 and len(right)>=3 and all(
             v[0].y1<=min(left[0][0].y0,right[0][0].y0)+2 for v in spanning):
-        rows=spanning+left+right
-    return rows
+        return _merge_same_line(spanning)+_merge_same_line(left)+_merge_same_line(right)
+    return _merge_same_line(rows)
 
 
 def _layout_bands(page,strict=False):
@@ -214,9 +291,11 @@ def _document_blocks(page):
         if blocks:
             a,b,old=blocks[-1]
             previous=bands[b-1][0]
-            starts=bool(re.match(r"^(?:\d+[.)]\s|[\u2022\u25cf\u25aa\u2013]\s|[A-Z][A-Za-z /-]{2,24}:\s)",t))
-            if (0<=r.y0-previous.y1<=max(8,r.height*.8)
-                    and abs(r.x0-previous.x0)<=12 and not starts
+            starts=bool(re.match(r"^(?:\d+[.)\-]\s*|[\u2022\u25cf\u25aa\u2013\-]\s+|[A-Z][A-Za-z /-]{2,24}:\s)",t))
+            prev_item=bool(re.match(r"^(?:\d+[.)\-]\s*|[\u2022\u25cf\u25aa\u2013\-]\s+)",old))
+            x_ok=abs(r.x0-previous.x0)<=18 or (prev_item and -4<=r.x0-previous.x0<=48)
+            if (-2<=r.y0-previous.y1<=max(9,r.height*.85)
+                    and x_ok and not starts
                     and not _immutable(old) and not _immutable(t)
                     and not old.rstrip().endswith((".",":","?","!")) and len(old)<750):
                 blocks[-1]=(a,i,old+" "+t)
@@ -299,9 +378,9 @@ def document_reply_html(raw,source):
         graphics=""
         if isinstance(labels,dict):
             for fig,rows in labels.items():
-                if re.fullmatch(r"[1-9]\d?",fig) and isinstance(rows,list) and 1<=len(rows)<=20:
+                if re.fullmatch(r"[1-9]\d?",fig) and isinstance(rows,list) and 1<=len(rows)<=40:
                     value=json.dumps(rows,ensure_ascii=False)
-                    if len(value)<=6000:
+                    if len(value)<=12000:
                         graphics+=f'<img src="academic-figure-{k}-{fig}" data-academic-ar-labels="{escape(value,quote=True)}">'
         if clean:
             clean[-1]=clean[-1].replace("</article>",graphics+"</article>")
@@ -849,6 +928,13 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures):
         if more:
             raise PilotFailure("pdf_overflow")
         text_h=max(21,filled[3]+5)
+        if label_image and page is not None and y+photo_h+text_h+12>page.rect.height-24:
+            avail_fig_h=page.rect.height-24-y-text_h-12
+            if avail_fig_h>=photo_h*.75 and photo_h>0:
+                fit=avail_fig_h/photo_h
+                photo_w*=fit
+                photo_h*=fit
+                x=min(max(24,clip.x0),w-24-photo_w)
         size=photo_h+text_h+12
         if size>1800:
             raise PilotFailure("pdf_overflow")
