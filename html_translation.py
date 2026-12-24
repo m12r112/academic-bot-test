@@ -243,7 +243,7 @@ def _label_list(raw):
         return ()
     if not isinstance(rows,list):
         return ()
-    return tuple(dict.fromkeys(row["text"].strip() for row in rows[:20] if isinstance(row,dict)
+    return tuple(dict.fromkeys(row["text"].strip() for row in rows[:40] if isinstance(row,dict)
                         and isinstance(row.get("text"),str) and len(row["text"])<=220
                         and re.search(r"[\u0621-\u064a]",row["text"])))
 
@@ -258,10 +258,51 @@ def _figure_box(value,pixels):
     return r
 
 
+def _adjacent_side_ok(original, r):
+    """Allow placement on any of the four sides around the original label."""
+    gap_x=max(0,original.x0-r.x1,r.x0-original.x1)
+    gap_y=max(0,original.y0-r.y1,r.y0-original.y1)
+    limit=max(12.0,original.height*1.2)
+    h_overlap=r.x1>original.x0 and r.x0<original.x1
+    v_overlap=r.y1>original.y0 and r.y0<original.y1
+    next_to=gap_x<=limit and v_overlap
+    above_or_below=gap_y<=limit and h_overlap
+    return next_to or above_or_below
+
+
+def _candidate_targets(original, pixels, hint=None):
+    """Yield model target first, then geometric candidates across all 4 sides."""
+    w,h=pixels.width,pixels.height
+    bounds=pdf.Rect(2,2,max(2,w-2),max(2,h-2))
+    if hint is not None:
+        yield hint
+    ow,oh=original.width,original.height
+    bh=max(10.0,oh*.9)
+    bw=max(ow*1.15,44.0)
+    side_w=max(ow*.95,42.0)
+    pad=max(2.0,min(6.0,oh*.15))
+    specs=(
+        # below
+        pdf.Rect(original.x0,original.y1+pad,original.x0+bw,original.y1+pad+bh),
+        pdf.Rect(original.x1-bw,original.y1+pad,original.x1,original.y1+pad+bh),
+        # above
+        pdf.Rect(original.x0,original.y0-pad-bh,original.x0+bw,original.y0-pad),
+        pdf.Rect(original.x1-bw,original.y0-pad-bh,original.x1,original.y0-pad),
+        # right
+        pdf.Rect(original.x1+pad,original.y0,original.x1+pad+side_w,original.y0+bh),
+        # left
+        pdf.Rect(original.x0-pad-side_w,original.y0,original.x0-pad,original.y0+bh),
+    )
+    for raw in specs:
+        cand=raw&bounds
+        if cand.width>=12 and cand.height>=7 and cand.get_area()<=.22*w*h:
+            yield cand
+
+
 def _localized_crop(pixels, raw):
-    """Add smaller Arabic to empty spaces; leave the original raster untouched."""
+    """Add smaller Arabic to empty space on any of the 4 sides around each label."""
     labels=json.loads(raw)
-    if not isinstance(labels,list) or not 1<=len(labels)<=20:
+    if not isinstance(labels,list) or not 1<=len(labels)<=40:
         raise ValueError("labels")
     with pdf.open() as panel:
         p=panel.new_page(width=pixels.width,height=pixels.height)
@@ -269,30 +310,36 @@ def _localized_crop(pixels, raw):
         originals=[_figure_box(label["box"],pixels) for label in labels]
         occupied=list(originals)
         for label,original in zip(labels,originals):
-            r=_figure_box(label["target"],pixels)
             text=label["text"]
             if not isinstance(text,str) or len(text)>220 or not re.search(r"[\u0621-\u064a]",text):
                 raise ValueError("invalid label")
-            gap_x=max(0,original.x0-r.x1,r.x0-original.x1)
-            gap_y=max(0,r.y0-original.y1)
-            next_to=gap_x<=original.height and r.y0<original.y1 and r.y1>original.y0
-            below=(r.y0>=original.y1 and gap_y<=original.height and r.x1>original.x0 and r.x0<original.x1)
-            if not (next_to or below) or any(r.intersects(x) for x in occupied):
-                raise ValueError("translation must sit beside or below the original")
-            sample=p.get_pixmap(clip=r,alpha=False)
-            data=sample.samples
-            if not data or any(max(data[k::3])-min(data[k::3])>24 for k in range(3)):
-                raise ValueError("target is not empty")
-            fg="#111" if sum(data[:3])>382 else "#fff"
-            size=min(30,original.height*.62,r.height*.75)
-            if size<5:
-                raise ValueError("label is too small")
-            spare,_=p.insert_htmlbox(r,'<div dir="rtl">'+escape(text)+"</div>",
-                    css=f"div {{margin:0;color:{fg};font-size:{size}pt;line-height:1.05}}",
-                    scale_low=.65)
-            if spare<0:
-                raise ValueError("localized label cannot fit")
-            occupied.append(r)
+            hint=None
+            if "target" in label and label["target"] is not None:
+                try:
+                    hint=_figure_box(label["target"],pixels)
+                except ValueError:
+                    hint=None
+            placed=False
+            for r in _candidate_targets(original,pixels,hint):
+                if not _adjacent_side_ok(original,r) or any(r.intersects(x) for x in occupied):
+                    continue
+                sample=p.get_pixmap(clip=r,alpha=False)
+                data=sample.samples
+                if not data or any(max(data[k::3])-min(data[k::3])>28 for k in range(3)):
+                    continue
+                fg="#111" if sum(data[:3])>382 else "#fff"
+                size=min(30,original.height*.62,r.height*.75)
+                if size<5:
+                    continue
+                spare,_=p.insert_htmlbox(r,'<div dir="rtl">'+escape(text)+"</div>",
+                        css=f"div {{margin:0;color:{fg};font-size:{size}pt;line-height:1.05}}",
+                        scale_low=.60)
+                if spare>=0:
+                    occupied.append(r)
+                    placed=True
+                    break
+            if not placed:
+                raise ValueError("localized label cannot fit on any side")
         return p.get_pixmap(alpha=False).tobytes("png")
 
 
@@ -381,7 +428,7 @@ def _part_html(part, source, page_index, archive, registered, figures=None):
         if tag in {"td","th"} and name in {"rowspan","colspan"}:
             return value.isascii() and value.isdecimal() and len(value)<=2 and 1<=int(value)<=30
         return tag=="img" and (name=="alt" or (name=="data-crop" and bool(re.fullmatch(CROP+"|"+FIGURE,value)))
-                                    or (name=="data-academic-ar-labels" and len(value)<=6000))
+                                    or (name=="data-academic-ar-labels" and len(value)<=12000))
     def normalize_src(tag):
         match=re.search(r"""\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""",tag[0],re.I)
         if not match:
