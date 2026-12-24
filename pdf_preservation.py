@@ -1,4 +1,3 @@
-
 """Lay a translation next to a native PDF page without rebuilding that page."""
 from io import BytesIO
 import json
@@ -159,16 +158,45 @@ _PAIR_RE=re.compile(r'<article\s+data-pair=["\x27](\d{1,3})-(\d{1,3})["\x27]\s*>
 _PAIR_OPEN=re.compile(r"<article\b[^>]*>",re.I)
 _PAIR_ATTR=re.compile(r"""\bdata-pair\s*=\s*(?:"([^"]+)"|'([^']+)'|([0-9]+))""",re.I)
 _PAIR_SPAN=re.compile(r"\s*(\d{1,3})(?:\s*[-\u2013\u2014:]\s*(\d{1,3}))?\s*")
-_NO_PROSE=re.compile(r"(?:(?:[A-Z][a-z]?\d*)+|[\u2070-\u209f\d\s+.,:%()=/<>\u2212\u00b1])+\Z")
+_MATH_OPS=r"+\-.,:%()=/<>\u00b0\u00b1\u00b7\u00d7\u00f7\u2013\u2014\u2032\u2033\u2070-\u209f\u2192\u2194\u21cc\u2202\u2207\u220f\u2211\u2212\u221a\u221d\u221e\u222b\u2248\u2260\u2261\u2264\u2265^_*|\[\]{};"
+_NO_PROSE=re.compile(rf"(?:[A-Za-z\u0370-\u03ff\d\s{_MATH_OPS}])+\Z")
+_MATH_FUNCS={"sin","cos","tan","cot","sec","csc","log","ln","exp","lim","max","min"}
+_STOPWORDS={"is","of","to","in","by","as","at","on","or","an","be","it","no","so","if","up","do","go","he","we","me","my","us"}
+_HAS_MATH_MARK=re.compile(r"[\d\u0370-\u03ff\u00b7\u00d7\u00f7\u00b1\u2212\u2248\u2260\u2261\u2264\u2265\u221a\u221e\u2192\u21cc\u2211\u222b\u2202\u2207\u2070-\u209f+=/%<>^]")
 
 
 def _immutable(text):
     text=text.strip()
-    if not _NO_PROSE.fullmatch(text):
+    if not text or not _NO_PROSE.fullmatch(text):
         return False
-    if any(len(word)>2 and word.isupper() for word in re.findall(r"[A-Za-z]+",text)):
+    words=re.findall(r"[A-Za-z]+",text)
+    has_mark=bool(_HAS_MATH_MARK.search(text))
+    if not words:
+        return True
+    for word in words:
+        low=word.lower()
+        if len(word)>2:
+            if low in _MATH_FUNCS and has_mark:
+                continue
+            # Allow compact chemical tokens like NaCl or FeSO4 only when no prose word exists
+            if not re.fullmatch(r"(?:[A-Z][a-z]?)+",word) or word.isupper():
+                return False
+        elif len(word)==2 and not has_mark and low in _STOPWORDS:
+            return False
+    chem_token=any(len(w)>2 and re.fullmatch(r"(?:[A-Z][a-z]?){2,}",w) for w in words)
+    return has_mark or chem_token or (len(words)<=2 and all(len(w)<=2 for w in words))
+
+
+def _translation_complete(body, english):
+    arabic_chars=len(ARABIC.findall(body))
+    if arabic_chars==0:
         return False
-    return len(text)<=2 or bool(re.search(r"\d|[+=/%<>\u2212\u00b1\u2070-\u209f]",text))
+    # Reject single-word pseudo-translations of substantial prose paragraphs
+    en_words=re.findall(r"[A-Za-z]{3,}",english)
+    if len(en_words)>=8:
+        min_arabic=max(8,int(len(en_words)*1.2))
+        return arabic_chars>=min_arabic
+    return True
 
 
 class TranslationCheck(PilotFailure):
@@ -302,6 +330,9 @@ def _check_sections(parts,source):
         _,bands=_layout_bands(page,True)
         bands=bands or _generic_bands(page)
         if not bands:
+            # Do not silently skip a page that still carries real prose text.
+            if sum(ch.isalpha() for ch in page.get_text())>=20:
+                bad.append(i)
             continue
         part=_canonical_articles(original)
         matches=list(_PAIR_RE.finditer(part))
@@ -315,10 +346,9 @@ def _check_sections(parts,source):
             if a!=start or not a<=b<=len(bands):
                 break
             body=_text(m[3])
-            if not ARABIC.search(body):
-                english=" ".join(v for _,v in bands[a-1:b])
-                if not _immutable(english):
-                    break
+            english=" ".join(v for _,v in bands[a-1:b])
+            if not _immutable(english) and not _translation_complete(body,english):
+                break
             start=b+1
         if start!=len(bands)+1:
             bad.append(i)

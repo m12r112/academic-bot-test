@@ -592,10 +592,14 @@ async def process(bot, j, kind, suffix=None, single=None):
             notice="\u0627\u0644\u062a\u062d\u0648\u064a\u0644 \u0645\u0627 \u0627\u062c\u062a\u0627\u0632 \u0641\u062d\u0635 \u0627\u0644\u0646\u0635 \u0648\u0627\u0644\u062a\u0646\u0633\u064a\u0642. \u0645\u0627 \u0623\u0631\u0633\u0644\u062a PDF \u0646\u0627\u0642\u0635\u061b \u0627\u0644\u0623\u0635\u0644 \u0645\u062d\u0641\u0648\u0638."
         elif isinstance(error,PilotFailure):
             code=str(error)
-            notice={"html_incomplete":"Helium ما رجّع علامة اكتمال المستند.","html_page":"ترتيب صفحات الرد ما طابق الملف الأصلي.","image_missing":"رابط صورة من الملف الأصلي ناقص أو موقعها غير صالح.","content_missing":"قسم من الترجمة طلع فارغ أو ما بيه نص عربي.","pdf_overflow":"التنسيق تجاوز حد الصفحات عند الطباعة.","pdf_integrity":"جزء من محتوى HTML ما ظهر عند طباعة الـPDF."}.get(code,"محتوى الترجمة ما اجتاز التحقق.")
+            diag_codes={"html_incomplete":"HTML_INCOMPLETE","html_page":"HTML_PAGE","image_missing":"IMAGE_MISSING","content_missing":"CONTENT_MISSING","pdf_overflow":"PDF_OVERFLOW","pdf_integrity":"PDF_INTEGRITY","running_margin":"RUNNING_MARGIN"}
+            safe_code=diag_codes.get(code,"TRANSLATION_CHECK")
+            bad_pages=getattr(error,"pages",()) or ()
+            page_note=(" | الصفحات: " + "، ".join(str(p) for p in bad_pages)) if bad_pages else ""
+            notice={"html_incomplete":"النموذج ما رجّع علامة اكتمال المستند.","html_page":"ترتيب صفحات الرد ما طابق الملف الأصلي.","image_missing":"رابط صورة من الملف الأصلي ناقص أو موقعها غير صالح.","content_missing":"قسم من الترجمة طلع فارغ أو ما بيه ترجمة عربية كافية.","pdf_overflow":"التنسيق تجاوز حد الصفحات عند الطباعة.","pdf_integrity":"جزء من محتوى HTML ما ظهر عند طباعة الـPDF.","running_margin":"تعارض في الهوامش المتكررة."}.get(code,"محتوى الترجمة ما اجتاز التحقق.")
             if j.pop("translation_repair_failed",False):
-                notice="Google \u0645\u0627 \u0643\u0645\u0651\u0644 \u0643\u0644 \u0623\u0642\u0633\u0627\u0645 \u0627\u0644\u062a\u0631\u062c\u0645\u0629 \u062d\u062a\u0649 \u0628\u0639\u062f \u0645\u062d\u0627\u0648\u0644\u0629 \u0627\u0644\u062a\u0635\u062d\u064a\u062d \u0627\u0644\u0622\u0644\u064a\u0629."
-            notice+=" ما أرسلت PDF ناقص؛ الملف الأصلي محفوظ."
+                notice+=" (حتى بعد محاولة التصحيح الآلية)."
+            notice+=f" ما أرسلت PDF ناقص؛ الملف الأصلي محفوظ.\nرمز التشخيص: {safe_code}{page_note}"
             try:
                 (j["dir"]/"translation-check.json").write_text(
                     json.dumps({"result":code if code in {"html_incomplete","html_page","image_missing","content_missing","pdf_overflow","pdf_integrity","running_margin"} else "other",
