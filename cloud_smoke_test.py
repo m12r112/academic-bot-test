@@ -60,4 +60,45 @@ with tempfile.TemporaryDirectory() as d:
         raw='{"pages":{"1":{"text":{"1":"انتقال الحرارة"},"figures":{}},"2":{"text":{"1":"unfinished'
         assert set(ns["recover_translation_pages"](raw,source,True))=={1}
 
+
+# Retry after an unavailable provider skips the already completed full translation.
+import hashlib
+from pdf_preservation import document_reply_html
+from html_pilot import PilotFailure
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    source=d/"source.pdf"
+    with pdf.open() as doc:
+        for label in ("Heat transfer","Thermal equilibrium"):
+            doc.new_page().insert_text((72,80),label,fontsize=18)
+        doc.save(source)
+    job={"id":"cached","mode":"translate","pages":(2,[]),"dir":d,"file":source}
+    calls=[]
+    class Simulated503(Exception):
+        pass
+    def mock_request(j, contents, mode, count, **kwargs):
+        scope=kwargs.get("repair_pages")
+        calls.append(scope)
+        assert contents==source.read_bytes()
+        if scope==(2,) and calls.count((2,))==1:
+            raise Simulated503()
+        with pdf.open(source) as doc:
+            return document_reply_html(json.dumps({"pages":{
+                str(i):{"text":{"1":"انتقال الحرارة" if i==1 else ("التوازن الحراري" if scope else "")},"figures":{}}
+                for i in (scope or (1,2))}},ensure_ascii=False),doc)
+    ns={"json":json,"re":re,"pdf":pdf,"hashlib":hashlib,"model_request":mock_request}
+    selected=[n for n in bot_tree.body if isinstance(n,(ast.FunctionDef,ast.ClassDef))
+              and n.name in {"ModelIncomplete","recover_translation_pages","perform_translation"}]
+    exec(compile(ast.Module(body=selected,type_ignores=[]),"cache-smoke","exec"),ns)
+    try:
+        list(ns["perform_translation"](job,"pdf"))
+    except Simulated503:
+        pass
+    else:
+        raise AssertionError("expected temporary correction failure")
+    assert (d/"translation-model-response.json").is_file()
+    assert list(ns["perform_translation"](job,"pdf"))==[2]
+    assert calls==[None,(2,),(2,)],calls
+    assert (d/"translation-html.pdf").is_file()
+
 print("OFFLINE_SMOKE_PASS")
