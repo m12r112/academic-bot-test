@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import csv
 import json
 import os
 from pathlib import Path
@@ -128,7 +129,7 @@ async def offer(bot, j):
     await bot.send_message(j["chat"], quote(j), reply_markup=keyboard(rows + [[("إلغاء", "cancel")]], j))
     if not rows:
         j["stage"] = "busy"
-        await bot.send_document(j["chat"], j["file"], filename="original-searchable.pdf")
+        await bot.send_document(j["chat"], j["file"], filename="original-searchable.pdf", caption="📊 لم يُرسل طلب إلى Google؛ الاستهلاك 0 توكن.")
         persist(j, "مكتمل")
         j["stage"] = "done"
 
@@ -476,6 +477,54 @@ def save_job_failure(j, error):
     return payload
 
 
+def token_report(j, *, interrupted=False):
+    """Summarize provider usage for this order, not a new API call."""
+    try:
+        with (DATA/"token_usage.csv").open(encoding="utf-8", newline="") as f:
+            rows = [r for r in csv.DictReader(f) if r["job_id"] == j["id"]]
+    except FileNotFoundError:
+        rows = []
+    except (OSError, csv.Error, KeyError, UnicodeError):
+        return f"📊 استهلاك الطلب #{j['id']}: تعذّر قراءة السجل."
+    head = f"📊 استهلاك الطلب #{j['id']} (تراكمي)"
+    if not rows:
+        return head + "\nلا توجد بيانات توكنات مؤكدة من Google."
+    fields = ("input_tokens", "output_tokens", "thought_tokens", "total_tokens")
+    def read_number(row, key):
+        try:
+            n = int(row.get(key, ""))
+            return n if n >= 0 else None
+        except (ValueError, TypeError):
+            return None
+    values = [[read_number(row, key) for key in fields] for row in rows]
+    totals = [sum(n for n in column if n is not None) if all(n is not None for n in column) else None
+              for column in zip(*values)]
+    def shown(n):
+        return f"{n:,}" if n is not None else "غير متوفر بالكامل"
+    lines = [head, f"ردود مسجّلة من Google: {len(rows)} (ترجمة: {sum(r.get('stage') == 'translation' for r in rows)}، OCR: {sum(r.get('stage') == 'ocr' for r in rows)})",
+             *[f"{label}: {shown(n)}" for label,n in zip(("الإدخال","الإخراج","التفكير","المجموع"),totals)]]
+    pages = j["pages"][0] if j["mode"] == "translate" else len(j["pages"][1])
+    if pages and totals[3] is not None:
+        lines.append(f"متوسط التوكنات لكل صفحة من الطلب ({pages}): {totals[3]/pages:,.1f}")
+    # Reference standard paid rates only for Helium; not a claim of actual billing.
+    models = {row.get("model", "") for row in rows}
+    if (models == {"gemini-helium"} and all(n is not None for n in totals)
+            and all(v[0]+v[1]+v[2]==v[3] for v in values)):
+        usd = (totals[0]*1.5 + (totals[1]+totals[2])*7.5)/1_000_000
+        iqd = usd*1650
+        lines.append(f"تقدير التكلفة المدفوعة لـHelium: ${usd:.5f} ≈ {iqd:,.1f} د.ع")
+        if pages:
+            lines.append(f"تقدير تكلفة الصفحة: {iqd/pages:,.1f} د.ع")
+        lines.append("على أساس 1,650 د.ع/$؛ ليس خصماً فعلياً (المجاني ضمن حصته بلا تكلفة).")
+    else:
+        lines.append("التكلفة: لا يمكن تقديرها بدقة من البيانات المتوفرة أو تسعير النموذج.")
+    if interrupted:
+        lines.append("الطلب لم يكتمل؛ الاستهلاك الذي لم يرجع به رد Google غير محسوب.")
+    else:
+        lines.append("الأرقام تخص الردود المسجّلة فقط، ولا تشمل محاولات بلا رد.")
+    return "\n".join(lines)
+
+
 async def process(bot, j, kind, suffix=None, single=None):
     is_ocr = kind == "ocr"
     before = "review" if single is not None else ("quote" if is_ocr or not j["pages"][1] else "review")
@@ -509,7 +558,7 @@ async def process(bot, j, kind, suffix=None, single=None):
         review_rows = [[("وافق وكمّل PDF","pdf")], [("إعادة صفحة","redo"),("إلغاء","cancel")]]
         rows = review_rows if needs_review else []
         j["failure_phase"]="telegram_delivery"
-        await bot.send_document(j["chat"], file, filename="translation.pdf" if not is_ocr else ("converted.pdf" if j["mode"]=="ocr" else None), reply_markup=keyboard(rows+[[("الدعم لهذا الطلب","help")]],j))
+        await bot.send_document(j["chat"], file, filename="translation.pdf" if not is_ocr else ("converted.pdf" if j["mode"]=="ocr" else None), caption=token_report(j), reply_markup=keyboard(rows+[[("الدعم لهذا الطلب","help")]],j))
         persist(j, "بانتظار مراجعتك" if needs_review else "مكتمل")
         j["stage"] = "review" if needs_review else "done"
         try:
@@ -616,7 +665,7 @@ async def process(bot, j, kind, suffix=None, single=None):
         else:
             notice="الطلب ما اكتمل"+detail+". الملف محفوظ؛ جرّب من زر إعادة المحاولة."
         try:
-            await bot.send_message(j["chat"], notice,
+            await bot.send_message(j["chat"], notice+"\n\n"+token_report(j, interrupted=True),
                                    reply_markup=keyboard(rows if support_review or bg_pending else rows+[[("إلغاء","cancel")]],j))
         except TelegramError:
             pass
