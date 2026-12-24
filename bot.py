@@ -27,9 +27,8 @@ from gemini_background_translation import BackgroundPending, BackgroundStopped
 if os.getenv("GITHUB_ACTIONS") != "true":
     load_dotenv(ROOT / ".env", encoding="utf-8-sig")
 DATA = ROOT / "data"
-HOME = [[("ترجمة مستندات", "translate")], [("تحويل سكان إلى PDF قابل للبحث والنسخ", "ocr")],
+HOME = [[("ترجمة مستندات", "translate")], [("تحويل سكان إلى PDF رقمي", "bgocrstart")],
         [("طلباتي", "orders")], [("تواصل ويّا الدعم", "support")]]
-HOME.append([("🧪 تجربة OCR بالخلفية","bgocrstart")])
 CONFIG = ("TELEGRAM_BOT_TOKEN", "GEMINI_API_KEY", "GEMINI_TRANSLATION_MODEL", "GEMINI_OCR_MODEL")
 pair_code = None
 active = None
@@ -702,7 +701,7 @@ async def click(u, c):
         (directory/"background-ocr-html").touch()
         active={"id":key,"mode":"ocr","dir":directory,"chat":u.effective_chat.id,"stage":"upload","ocr_background_trial":True}
         persist(active,"بانتظار الملف")
-        await q.message.reply_text("اختبار شخصي فقط: ارفع PDF مصوّر تجريبي غير حساس. Google ستحفظ الطلب مؤقتاً بهذا الوضع. لن يُرسل شيء قبل موافقتك على التحويل.",reply_markup=keyboard([[("إلغاء","cancel")]],active))
+        await q.message.reply_text("ارفع PDF مصوّر غير حساس لتحويله إلى PDF رقمي قابل للبحث والنسخ. Google ستحفظ الطلب مؤقتاً بهذا الوضع، ولن يُرسل شيء قبل موافقتك على التحويل.",reply_markup=keyboard([[("إلغاء","cancel")]],active))
         return
     if re.fullmatch(r"[0-9a-f]{10}:bgocrresume",a):
         if j and j.get("stage")=="busy":
@@ -743,7 +742,10 @@ async def click(u, c):
                 "pages":pages,"stage":"busy","background_trial":True}
         c.application.create_task(process(c.bot,active,"translate",suffix="pdf"),update=u)
         return
-    if a in ("translate","ocr"):
+    if a == "ocr":
+        await q.message.reply_text("تم استبدال هذا الزر بزر «تحويل سكان إلى PDF رقمي». افتح القائمة من /start.",reply_markup=keyboard(HOME))
+        return
+    if a == "translate":
         if j and j.get("stage") == "busy":
             await q.message.reply_text("طلبك قيد المعالجة. كمّل من «طلباتي».")
             return
