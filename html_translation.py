@@ -23,7 +23,7 @@ TAGS = ("p", "br", "h1", "h2", "h3", "h4", "h5", "h6", "table", "thead",
         "tbody", "tfoot", "tr", "td", "th", "img", "figure", "figcaption",
         "ol", "ul", "li", "strong", "b", "em", "i", "sub", "sup", "div", "span", "hr")
 CSS = CSSSanitizer(allowed_css_properties=(
-    "color","background-color","font-size","font-weight","font-style","text-align",
+    "color","background-color","font-size","font-weight","font-style","font-family","text-decoration","text-align",
     "padding","padding-top","padding-bottom","padding-left","padding-right",
     "margin","margin-top","margin-bottom","margin-left","margin-right",
     "border","border-width","border-color","border-style","border-collapse",
