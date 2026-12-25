@@ -1187,6 +1187,11 @@ async def process(bot, j, kind, suffix=None, single=None):
             details="، ".join(f"{p}: {code}" for p,code in sorted(error.slide_failures.items()))
             notice=("ما اكتملت نسخة السلايدات العربية بأمان. الأصل ورد Google محفوظان؛ "
                     "إعادة المحاولة تطلب تصحيح الصفحات المرفوضة فقط. ما أرسلت ملف ناقص.\nرمز التشخيص: "+details)
+            # The test owner can see the specific rejected source phrase in
+            # their own private chat. Never include content in public logs.
+            if j.get("chat")==owner() and getattr(error,"slide_diagnostics",None):
+                snippets="\n".join(f"{p}: {value}" for p,value in sorted(error.slide_diagnostics.items()))
+                notice+="\nتفاصيل الفحص التجريبي (النص الأصلي للعنصر المرفوض):\n"+snippets[:900]
         elif isinstance(error,PilotFailure):
             code=str(error)
             diag_codes={"html_incomplete":"HTML_INCOMPLETE","html_page":"HTML_PAGE","image_missing":"IMAGE_MISSING","content_missing":"CONTENT_MISSING","pdf_overflow":"PDF_OVERFLOW","pdf_integrity":"PDF_INTEGRITY","running_margin":"RUNNING_MARGIN"}
