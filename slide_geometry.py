@@ -153,7 +153,7 @@ def _match_phrase(hint, expected, detected, excluded, w, h, max_dx, max_dy):
             dx,dy=_dist(r,hint)
             if dx>max_dx or dy>max_dy:continue
             cx=abs((r.x0+r.x1-hint.x0-hint.x1)/2)/w
-            cy=abs((r.y0+r.y1-hint.y0-hint.y1)/2)/h
+            cy=abs((r.y0+r.y1-hint.y0-hint.y1)/h)
             score=similarity*4-(dx/w+dy/h)*7-(cx+cy)*.45+(.3 if group in groups else 0)+conf/900
             candidates.append((score,k))
         if candidates:
@@ -181,7 +181,7 @@ def _re_read_local(page, hint, b, expected, image, base_weight):
     attempts=((.015,.018,(6,)),(.012,.045,(6,)),(.025,.028,(6,)),(.04,.045,(11,7)))
     if len(expected)<=5:
         attempts=((.008,.010,(6,)),)+attempts
-    minimum=.83 if len(expected)<=5 else .63
+    minimum=.90 if len(expected)<=5 else .63
     needed_weight=max(base_weight*.90,sum(map(len,expected))*minimum)
     best=None
     for ax,ay,psms in attempts:
@@ -217,6 +217,38 @@ def _re_read_local(page, hint, b, expected, image, base_weight):
                     return newregions
     return best[1] if best is not None else None
 
+def _token_owners(rows, detected, w, h):
+    """Map each detected token to a unique owning phrase index when it lies
+    clearly inside that phrase's hint box (or is strongly closer to it than
+    to any other lexically matching phrase). Prevents stealing even inside the
+    tight proximity window."""
+    owners={}
+    expected_per_row=[words(b["original"]) for _,b in rows]
+    for k,(val,r,_,_) in enumerate(detected):
+        inside=[]
+        matching=[]
+        for j,(jh,_) in enumerate(rows):
+            oexp=expected_per_row[j]
+            if not oexp or not any(_similar(t,val)>=.72 for t in oexp):
+                continue
+            dx,dy=_dist(r,jh)
+            cx=abs((r.x0+r.x1-jh.x0-jh.x1)/2)/w
+            cy=abs((r.y0+r.y1-jh.y0-jh.y1)/h)
+            matching.append((dx/w+dy/h,cx+cy,j))
+            if (r&jh).get_area()>=.45*max(1e-6,r.get_area()):
+                inside.append(j)
+        if len(inside)==1:
+            owners[k]=inside[0]
+        elif not inside and len(matching)>=2:
+            matching.sort()
+            best_d,_,best_j=matching[0]
+            next_d,_,_=matching[1]
+            # Only lock when best phrase is strictly inside tight range and
+            # noticeably closer than the runner-up.
+            if best_d<=.06 and best_d<next_d*.5:
+                owners[k]=best_j
+    return owners
+
 def locate(page, rows, detected, image=None):
     """Match model's source words to independently measured text boxes.
     Only these measured coordinates may be used for erase masks."""
@@ -225,6 +257,7 @@ def locate(page, rows, detected, image=None):
     # Process more distinctive longer text first; repeated short labels use
     # tight proximity first so farther phrases cannot steal their tokens.
     order=sorted(range(len(rows)),key=lambda i: -sum(len(t) for t in words(rows[i][1]["original"])))
+    owners=_token_owners(rows,detected,w,h)
     matches={}
     for i in order:
         hint,b=rows[i]; expected=words(b["original"])
@@ -233,13 +266,16 @@ def locate(page, rows, detected, image=None):
             if b.get("keep"): matches[i]=[];continue
             raise ValueError("slide_geometry_missing")
         target_weight=sum(map(len,expected))
+        # Never allow either tight OR wide matching to steal a token uniquely
+        # owned by another phrase's hint box.
+        blocked=set(used)
+        for k,o in owners.items():
+            if o!=i:blocked.add(k)
         # Prefer tight proximity first so repeated words (e.g. callout vs list)
-        # never steal tokens from a closer phrase before checking full match.
-        found,weight=_match_phrase(hint,expected,detected,used,w,h,w*.075,h*.075)
+        # stay spatially coherent inside their own phrase.
+        found,weight=_match_phrase(hint,expected,detected,blocked,w,h,w*.075,h*.075)
         if weight<target_weight*.95:
-            # Never let a wide fallback steal tokens that lie strictly inside
-            # another phrase's tight box and lexically belong to that phrase.
-            reserved=set(used)
+            reserved=set(blocked)
             for j,(ohint,ob) in enumerate(rows):
                 if j==i:continue
                 oexp=words(ob["original"])
