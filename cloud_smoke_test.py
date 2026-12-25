@@ -453,3 +453,120 @@ with tempfile.TemporaryDirectory() as d:
         else:
             raise AssertionError("real overlapping glyphs must be rejected")
 print("OCR_TARGETED_REPAIR_PASS")
+
+
+# OCR physical-page mapping, complete-row JSON recovery, and no automatic
+# full retry on a completely rejected batch.
+from ocr_rebuild import parse_mixed_reply,mixed_response_schema
+assert parse_mixed_reply('{"pages":[{"page":1,"lines":[],"visuals":[]},{"page":2,"lines":')['pages']==[{"page":1,"lines":[],"visuals":[]}]
+assert mixed_response_schema()["properties"]["pages"]["items"]["required"]==["page","lines","visuals"]
+assert "html" not in mixed_response_schema()["properties"]["pages"]["items"]["properties"]["lines"]["items"]["required"]
+assert "physical page number" in rebuild_prompt(2,[3,11],mixed=True)
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    src=d/"original.pdf"
+    with pdf.open() as source:
+        for n in range(4):
+            source.new_page().insert_text((40,40),f"Source {n+1}")
+        source.save(src)
+    job={"id":"mixed-batch","mode":"translate","pages":(4,[1,3]),"dir":d,"file":src}
+    def bad(index):
+        return {"page":index,"visuals":[],"lines":[{"text":"Exact text","html":"Wrong","box":[20,20,600,200],
+                         "font_size":20,"color":"#000","inside_visual":False}]}
+    calls=[]
+    def fake_request(j,contents,mode,count,source_page=None,**kw):
+        calls.append(kw["ocr_pages"])
+        with pdf.open(stream=contents,filetype="pdf") as subset:
+            assert len(subset)==2 and "Source 2" in subset[0].get_text() and "Source 4" in subset[1].get_text()
+        return {"pages":[bad(1),bad(2)]}
+    ns={"pdf":pdf,"json":json,"model_request":fake_request}
+    exec(compile(ast.Module(body=[funcs["fetch_ocr_pages"],funcs["perform_ocr"]],type_ignores=[]),"ocr-map-smoke","exec"),ns)
+    try:
+        list(ns["perform_ocr"](job,[1,3]))
+    except MixedOCRCheck as exc:
+        assert exc.failures=={2:"OCR_TEXT_HTML_MISMATCH",4:"OCR_TEXT_HTML_MISMATCH"},exc.failures
+    else:
+        raise AssertionError("invalid text must not be delivered")
+    assert calls==[[2,4]],calls
+    assert job["ocr_blocked_all"] and not (d/"prepared.pdf").exists()
+    assert json.loads((d/"ocr-translation-rebuild-v1-4.json").read_text())["page"]==4
+    # Explicit user retry after a reported complete failure can repair once.
+    (d/"last-job-failure.json").write_text(json.dumps({"ocr_failures":{2:"OCR_TEXT_HTML_MISMATCH",4:"OCR_TEXT_HTML_MISMATCH"}}))
+    def fixed_request(j,contents,mode,count,source_page=None,**kw):
+        calls.append(kw["ocr_pages"])
+        assert set(j["ocr_repair_codes"])=={2,4}
+        rows=[bad(1),bad(2)]
+        for row in rows:
+            del row["lines"][0]["html"]
+        return {"pages":rows}
+    ns["model_request"]=fixed_request
+    assert list(ns["perform_ocr"](job,[1,3]))==[2,4]
+    assert calls==[[2,4],[2,4]]
+    with pdf.open(d/"prepared.pdf") as clean:
+        assert "Exact text" in clean[1].get_text() and "Exact text" in clean[3].get_text()
+        assert "Source 1" in clean[0].get_text() and "Source 3" in clean[2].get_text()
+
+# Exercise the message actually received by Telegram, not merely the renderer.
+import asyncio
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    replies=[]
+    class FakeTelegramError(Exception): pass
+    class FakeProviderError(Exception): pass
+    class FakeBot:
+        async def send_message(self, chat, text, **kw):
+            replies.append((text,kw))
+    def fake_fail(j,pages):
+        j["failure_phase"]="ocr_render"
+        j["ocr_blocked_all"]=True
+        raise MixedOCRCheck({3:"OCR_TEXT_FIT",11:"OCR_PAGE_MAP"})
+        yield
+    ns={"asyncio":asyncio,"json":json,"os":os,"TelegramError":FakeTelegramError,
+        "GeminiUnavailable":FakeProviderError,"QuotaWait":FakeProviderError,
+        "BackgroundPending":FakeProviderError,"BackgroundStopped":FakeProviderError,
+        "PilotFailure":FakeProviderError,"NEEDS_REVIEW":"review",
+        "perform_ocr":fake_fail,"persist":lambda *a:None,"nnext":lambda gen:next(gen,False),
+        "transport_failure":lambda e:None,"error_code":lambda e:None,
+        "token_report":lambda *a,**kw:"TOKEN_REPORT","keyboard":lambda rows,j:rows}
+    exec(compile(ast.Module(body=[funcs["process"],funcs["save_job_failure"]],type_ignores=[]),"ocr-message-smoke","exec"),ns)
+    j={"id":"diagnostics","mode":"translate","pages":(14,[2,10]),"dir":d,"chat":1,
+       "model_result":{"status":"completed","codes":[],"max_output_tokens":65536}}
+    asyncio.run(ns["process"](FakeBot(),j,"ocr"))
+    notice,opts=replies[-1]
+    assert "3: OCR_TEXT_FIT" in notice and "11: OCR_PAGE_MAP" in notice
+    assert "RENDER_UNKNOWN" not in notice and "TOKEN_REPORT" in notice and "HTML" not in notice
+    assert any(action=="convert" for row in opts["reply_markup"] for _,action in row)
+print("OCR_DIAGNOSTIC_AND_BUDGET_PASS")
+
+# Verify the actual provider request is structured only for mixed OCR, with
+# bounded thinking, and that response text is saved before local JSON parsing.
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    (d/"prompts").mkdir()
+    (d/"prompts"/"ocr.txt").write_text("test prompt")
+    calls=[]
+    class OcrClient:
+        def __init__(self,**kw):
+            self.interactions=SimpleNamespace(create=self.create)
+        def create(self,**kw):
+            calls.append(kw)
+            return SimpleNamespace(status="completed",output_text='{"pages":[{"page":1,"lines":[],"visuals":[]}]}',
+                                   usage={"total_input_tokens":1,"total_output_tokens":1})
+        def close(self): pass
+    ns={"ROOT":d,"DATA":d,"pdf":pdf,"json":json,"re":re,"base64":base64,"time":time,
+        "os":SimpleNamespace(environ={"GEMINI_OCR_MODEL":"gemini-helium","GEMINI_API_KEY":"synthetic"}),
+        "genai":SimpleNamespace(Client=OcrClient,types=SimpleNamespace(HttpOptions=lambda **k:k,HttpRetryOptions=lambda **k:k)),
+        "reserve":lambda *a:None,"limits_file":lambda *a:(),"call_with_service_retry":lambda fn:fn(),
+        "register_429":lambda *a:None,"record_usage":lambda *a,**kw:None,
+        "model_result":lambda a,b:{"status":a.status,"codes":[],"max_output_tokens":b}}
+    exec(compile(ast.Module(body=[funcs["model_request"]],type_ignores=[]),"ocr-provider-smoke","exec"),ns)
+    job={"id":"mixed","mode":"translate","dir":d}
+    assert "pages" in ns["model_request"](job,b"synthetic","ocr",1,ocr_pages=[4])
+    assert calls[-1]["generation_config"]=={"max_output_tokens":65536,"thinking_level":"medium"}
+    assert calls[-1]["response_format"]["schema"]==mixed_response_schema()
+    assert len(list(d.glob("ocr-raw-*.json")))==1
+    job["mode"]="ocr"
+    assert "pages" in ns["model_request"](job,b"synthetic","ocr",1,ocr_pages=[4])
+    assert "generation_config" not in calls[-1] and "response_format" not in calls[-1]
+    assert len(list(d.glob("ocr-raw-*.json")))==1
+print("OCR_PROVIDER_REQUEST_PASS")
