@@ -13,7 +13,7 @@ from bleach.css_sanitizer import CSSSanitizer
 import pymupdf as pdf
 
 from html_pilot import MODEL_END, PilotFailure
-from documents import repeated_slide_art, slide_layout
+from documents import repeated_slide_art, slide_layout, is_reconstructed_page
 
 CROP = r"academic-crop-(\d{1,2})-(\d{1,4})-(\d{1,4})-(\d{1,4})-(\d{1,4})"
 FIGURE = r"academic-figure-(\d{1,2})-(\d{1,2})"
@@ -225,9 +225,11 @@ def source_figures(doc):
     result={}
     for i,p in enumerate(doc,1):
         rects=[]
+        rebuilt=is_reconstructed_page(p)
         for im in p.get_image_info():
             rect=pdf.Rect(im["bbox"]) & p.rect
-            if rect.width<36 or rect.height<32 or not .025<=rect.get_area()/p.rect.get_area()<.90:
+            if (rect.width<(16 if rebuilt else 36) or rect.height<(12 if rebuilt else 32)
+                    or not (.001 if rebuilt else .025)<=rect.get_area()/p.rect.get_area()<.90):
                 continue
             if not any(tuple(round(x) for x in rect)==tuple(round(x) for x in prev) for prev in rects):
                 rects.append(rect)
@@ -759,3 +761,4 @@ def render_html_translation(raw, source_path, destination, count):
                 check.insert_pdf(source,from_page=0,to_page=0,start_at=0)
         result=check.tobytes(garbage=3,deflate=True)
     destination.write_bytes(result)
+
