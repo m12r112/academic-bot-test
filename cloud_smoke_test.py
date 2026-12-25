@@ -811,6 +811,33 @@ with tempfile.TemporaryDirectory() as d:
     else:
         raise AssertionError("unsafe erase must not be delivered")
     assert not (d/"unsafe.pdf").exists()
+# Dense, small text with an exact glyph box on a flat colored label.
+# Dilation previously consumed nearly the whole box and falsely rejected it.
+from slide_bilingual import erase_text
+from PIL import ImageDraw, ImageFont
+canvas=Image.new("RGB",(300,80),(246,220,235))
+draw=ImageDraw.Draw(canvas)
+draw.text((20,20),"Organized lamellae",fill=(18,21,43),
+          font=ImageFont.truetype("DejaVuSans-Bold.ttf",12))
+original_pixels=np.array(canvas)
+ys,xs=np.where(np.any(original_pixels!=[246,220,235],axis=2))
+tight=pdf.Rect(xs.min(),ys.min(),xs.max()+1,ys.max()+1)
+edited=original_pixels.copy()
+assert erase_text(edited,tight,pdf.Rect(0,0,300,80),"#12152b")>0
+assert np.max(np.abs(edited.astype(int)-[246,220,235]))<=10
+assert np.array_equal(edited[:int(tight.y0)],original_pixels[:int(tight.y0)])
+assert np.array_equal(edited[int(tight.y1):],original_pixels[int(tight.y1):])
+# A uniformly ink-colored rectangle has no verified background and must
+# not be painted over just because the provider marked it as a text box.
+uncertain=np.zeros((20,40,3),np.uint8)
+before=uncertain.copy()
+try:
+    erase_text(uncertain,pdf.Rect(0,0,40,20),pdf.Rect(0,0,40,20),"#000000")
+except ValueError as exc:
+    assert str(exc)=="slide_mask_uncertain"
+else:
+    raise AssertionError("unverified background accepted")
+assert np.array_equal(uncertain,before)
 print("SLIDE_PAIR_RENDER_PASS")
 
 # Exercise offer and translation dispatch without importing the bot or any
