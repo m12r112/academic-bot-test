@@ -11,7 +11,7 @@ import pymupdf as pdf
 from html_translation import (PRINT_STYLE, _parts, _part_html, _text,
                               page_design, slide_originals, source_figures, _localized_crop, _label_list)
 from html_pilot import MODEL_END, PilotFailure
-from documents import slide_layout
+from documents import slide_layout, is_reconstructed_page, mixed_rebuilt
 from arabic_style import font_css, style_runs, block_style, style_css, styled_paragraph
 
 ARABIC=re.compile(r"[\u0621-\u064a]")
@@ -101,7 +101,7 @@ def _running_chrome(doc):
     return frozenset(k for k,v in counts.items() if v>=threshold)
 
 
-def _merge_same_line(rows):
+def _merge_same_line(rows, separate_columns=False):
     """Join word/span fragments that share the same visual baseline."""
     if not rows:
         return []
@@ -115,6 +115,10 @@ def _merge_same_line(rows):
             gcy=(gr.y0+gr.y1)/2
             min_h=max(1.0,min(r.height,gr.height))
             overlap=min(r.y1,gr.y1)-max(r.y0,gr.y0)
+            if separate_columns and min(abs(r.x0-q.x1) if r.x0>=q.x1 else
+                                        abs(q.x0-r.x1) if q.x0>=r.x1 else 0
+                                        for q,_ in g)>max(9,min_h*1.2):
+                continue
             if abs(cy-gcy)<=max(3.5,min_h*.45) or overlap>=min_h*.45:
                 g.append((r,t))
                 placed=True
@@ -143,6 +147,7 @@ def _generic_bands(page):
     rows=[]
     w,h=page.rect.width,page.rect.height
     chrome=_running_chrome(getattr(page,"parent",None))
+    rebuilt=is_reconstructed_page(page)
     for block in page.get_text("dict",flags=pdf.TEXTFLAGS_TEXT)["blocks"]:
         for line in block.get("lines",[]):
             r=pdf.Rect(line["bbox"])&page.rect
@@ -163,12 +168,12 @@ def _generic_bands(page):
     spanning=[v for v in rows if v not in left and v not in right]
     if len(left)>=3 and len(right)>=3 and all(
             v[0].y1<=min(left[0][0].y0,right[0][0].y0)+2 for v in spanning):
-        return _merge_same_line(spanning)+_merge_same_line(left)+_merge_same_line(right)
-    return _merge_same_line(rows)
+        return _merge_same_line(spanning,rebuilt)+_merge_same_line(left,rebuilt)+_merge_same_line(right,rebuilt)
+    return _merge_same_line(rows,rebuilt)
 
 
 def _layout_bands(page,strict=False):
-    panel,bands=_paired_panel(page)
+    panel,bands=(None,[]) if is_reconstructed_page(page) else _paired_panel(page)
     if bands or not strict or page.rotation or page.cropbox!=page.mediabox:
         return panel,bands
     rows=_generic_bands(page)
@@ -438,7 +443,7 @@ for unlabeled images. On a page without indexed prose, account for every listed
 image ID explicitly: return its translated label records, or [] only if the
 image really has no translatable text.
 No code fences, explanation, or markdown outside the JSON.
-"""+"\n".join(rows)
+"""+"\n".join(rows)+("\nFor this mixed OCR document, account for every listed image on every page even when it has ordinary body text; use [] only for genuinely unlabeled figures." if mixed_rebuilt(source) else "")
 
 
 def document_reply_html(raw,source):
@@ -482,7 +487,7 @@ def document_reply_html(raw,source):
         graphics=""
         if isinstance(labels,dict):
             for fig,rows in labels.items():
-                if re.fullmatch(r"[1-9]\d?",fig) and isinstance(rows,list) and (not bands or rows) and len(rows)<=40:
+                if re.fullmatch(r"[1-9]\d?",fig) and isinstance(rows,list) and (not bands or rows or mixed_rebuilt(source)) and len(rows)<=40:
                     value=json.dumps(rows,ensure_ascii=False)
                     if len(value)<=12000:
                         graphics+=f'<img src="academic-figure-{k}-{fig}" data-academic-ar-labels="{escape(value,quote=True)}">'
@@ -543,6 +548,14 @@ def _check_sections(parts,source):
             start=b+1
         if start!=len(bands)+1:
             bad.append(i)
+            continue
+        if mixed_rebuilt(source):
+            # Rebuilt images are only actual diagrams. Every diagram must be
+            # explicitly accounted for, with labels or an explicit empty array.
+            try:
+                _figure_only_entries("".join(m[0] for m in _IMG.finditer(part)),i,figures.get(i,()))
+            except PilotFailure:
+                bad.append(i)
     return tuple(bad)
 
 
@@ -656,7 +669,7 @@ _IMG=re.compile(r"<img\b[^>]*>",re.I)
 _ATTR=re.compile(r"""\b(src|data-academic-ar-labels)\s*=\s*(?:"([^"]*)"|'([^']*)')""",re.I)
 
 
-def _figure_additions(part,base,figures):
+def _figure_additions(part,base,figures,*,keep_unlabeled=False):
     """Use the original graphic once, laying Arabic on it only if safe."""
     entries={}
     def take(m):
@@ -669,18 +682,25 @@ def _figure_additions(part,base,figures):
             raise PilotFailure("image_missing")
         raw=attrs.get("data-academic-ar-labels","")
         names=_label_list(raw)
-        if not names:
+        if not names and not (mixed_rebuilt(base.parent) and raw.strip()=="[]"):
             raise PilotFailure("image_missing")
+        if not names and not keep_unlabeled:
+            entries[n]=None
+            return ""
         r=figures[n-1]
         pix=base.get_pixmap(clip=r,matrix=pdf.Matrix(2,2),alpha=False)
         try:
-            png=_localized_crop(pix,raw)
+            png=_localized_crop(pix,raw) if names else pix.tobytes("png")
         except (ValueError,TypeError,RuntimeError,KeyError,IndexError):
             raise TranslationCheck("image_missing",(base.number+1,)) from None
         expanded=bool(png and pdf.Pixmap(png).width>pix.width+3)
+        if png and mixed_rebuilt(base.parent) and len(png)>500000:
+            jpeg=pdf.Pixmap(png).tobytes("jpeg",jpg_quality=94)
+            if len(jpeg)<len(png)*.45:
+                png=jpeg
         entries[n]=(r,png,names,expanded)
         return ""
-    return _IMG.sub(take,part),list(entries.values())
+    return _IMG.sub(take,part),[item for item in entries.values() if item is not None]
 
 
 def _figure_only_entries(part,page_number,figures):
@@ -1110,7 +1130,7 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures):
     if not bands:
         return False
     typography=style_runs(base,bands)
-    part,art=_figure_additions(_canonical_articles(part),base,figures)
+    part,art=_figure_additions(_canonical_articles(part),base,figures,keep_unlabeled=mixed_rebuilt(base.parent))
     matches=list(_PAIR_RE.finditer(part))
     if not matches or _text(_PAIR_RE.sub("",part)):
         raise PilotFailure("content_missing")
@@ -1210,6 +1230,13 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures):
             if spare<0:
                 raise PilotFailure("pdf_integrity")
         y+=size
+    pending=sorted(art,key=lambda item:(item[0].y0,item[0].x0)) if mixed_rebuilt(base.parent) else []
+    def place_art(item):
+        r,png,names,expanded=item
+        if png:
+            place(r,None,png)
+        else:
+            raise TranslationCheck("image_missing",(base.number+1,))
     start=1
     for m in matches:
         a,b=int(m[1]),int(m[2])
@@ -1227,6 +1254,10 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures):
         prev_same=a>1 and bands[a-2][0].y1>bands[a-1][0].y0+2
         next_same=b<len(bands) and bands[b][0].y0<bands[b-1][0].y1-2
         clip=(clip+pdf.Rect(0 if prev_same else -2,-1,0 if next_same else 2,1))&base.rect
+        # In a mixed slide, keep the diagram before its caption and retain
+        # the source vertical order instead of appending every picture at end.
+        while pending and pending[0][0].y0<clip.y0-2:
+            place_art(pending.pop(0))
         if immutable:
             place(clip,None)
             continue
@@ -1239,11 +1270,8 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures):
 
     if start!=len(bands)+1:
         raise PilotFailure("content_missing")
-    for r,png,names,expanded in art:
-        if png:
-            place(r,None,png)
-        else:
-            raise TranslationCheck("image_missing",(base.number+1,))
+    for item in (pending if mixed_rebuilt(base.parent) else art):
+        place_art(item)
     return True
 
 
@@ -1311,3 +1339,4 @@ def render_preserved_translation(raw,source_path,destination,count,*,original_pa
         if not arabic_found and not any(ARABIC.search(normalize("NFKC",p.get_text())) for p in output):
             raise PilotFailure("content_missing")
         destination.write_bytes(output.tobytes(garbage=4,deflate=True,deflate_images=True,deflate_fonts=True,use_objstms=1))
+
