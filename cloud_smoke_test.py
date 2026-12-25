@@ -570,3 +570,121 @@ with tempfile.TemporaryDirectory() as d:
     assert "generation_config" not in calls[-1] and "response_format" not in calls[-1]
     assert len(list(d.glob("ocr-raw-*.json")))==1
 print("OCR_PROVIDER_REQUEST_PASS")
+
+
+# Gemini review: token-limited incomplete responses without usable pages are
+# distinct from valid completed responses with invalid physical page mapping.
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    (d/"prompts").mkdir()
+    (d/"prompts"/"ocr.txt").write_text("test")
+    response=SimpleNamespace(status="incomplete",output_text='{"pages":[{"page":1,"lines":',
+        usage={"total_input_tokens":1,"total_output_tokens":1})
+    class CutClient:
+        def __init__(self,**kw):
+            self.interactions=SimpleNamespace(create=lambda **kw:response)
+        def close(self): pass
+    ns={"ROOT":d,"DATA":d,"pdf":pdf,"json":json,"re":re,"base64":base64,"time":time,
+        "os":SimpleNamespace(environ={"GEMINI_OCR_MODEL":"gemini-helium","GEMINI_API_KEY":"synthetic"}),
+        "genai":SimpleNamespace(Client=CutClient,types=SimpleNamespace(HttpOptions=lambda **k:k,HttpRetryOptions=lambda **k:k)),
+        "reserve":lambda *a:None,"limits_file":lambda *a:(),"call_with_service_retry":lambda fn:fn(),
+        "register_429":lambda *a:None,"record_usage":lambda *a,**kw:None,
+        "model_result":lambda a,b:{"status":a.status,"codes":["MAX_OUTPUT_TOKENS"],"max_output_tokens":b}}
+    selected=[n for n in bot_tree.body if isinstance(n,(ast.FunctionDef,ast.ClassDef)) and n.name in {"ModelIncomplete","model_request","fetch_ocr_pages"}]
+    exec(compile(ast.Module(body=selected,type_ignores=[]),"ocr-incomplete-review","exec"),ns)
+    job={"id":"cut","mode":"translate","dir":d}
+    try:
+        ns["model_request"](job,b"synthetic","ocr",2,ocr_pages=[3,11])
+    except ns["ModelIncomplete"]:
+        pass
+    else:
+        raise AssertionError("truncation before first page must be MODEL_INCOMPLETE")
+    assert len(list(d.glob("ocr-raw-*.json")))==1
+    response.output_text='{"pages":[{"page":1,"lines":[{"text":"Valid"}],"visuals":[]},{"page":2,"lines":'
+    assert len(ns["model_request"](job,b"synthetic","ocr",2,ocr_pages=[3,11])["pages"])==1
+    with pdf.open() as original:
+        for _ in range(11):
+            original.new_page()
+        assert set(ns["fetch_ocr_pages"](job,original,[2,10]))=={2}
+        response.output_text='{"pages":[{"page":99,"lines":[{"text":"Not mapped"}],"visuals":[]}]}'
+        try:
+            ns["fetch_ocr_pages"](job,original,[2,10])
+        except ns["ModelIncomplete"]:
+            pass
+        else:
+            raise AssertionError("incomplete response without usable mapped pages must not be OCR_PAGE_MAP")
+        response.status="completed"
+        assert ns["fetch_ocr_pages"](job,original,[2,10])=={}
+print("OCR_INCOMPLETE_REVIEW_PASS")
+
+# A prior failed OCR on this order is a user retry; changed error codes or
+# page numbers must not prevent correction of an entirely cached batch.
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    src=d/"original.pdf"
+    with pdf.open() as source:
+        for n in range(4):
+            source.new_page().insert_text((40,40),f"Source {n+1}")
+        source.save(src)
+    job={"id":"review-retry","mode":"translate","pages":(4,[1,3]),"dir":d,"file":src}
+    def row(index,broken=True):
+        return {"page":index,"index":index-1,"visuals":[],"lines":[{"text":"Exact text","html":"Wrong" if broken else "Exact text",
+               "box":[20,20,600,200],"font_size":20,"color":"#000000","inside_visual":False}]}
+    for p in (2,4):
+        (d/f"ocr-translation-rebuild-v1-{p}.json").write_text(json.dumps(row(p)))
+    # The earlier failure was on a different page with a different reason.
+    (d/"last-job-failure.json").write_text(json.dumps({"ocr_failures":{"2":"OCR_TEXT_FIT"}}))
+    calls=[]
+    def fake_request(j,original,indices):
+        calls.append(tuple(indices))
+        assert j["ocr_repair_codes"]=={2:"OCR_TEXT_HTML_MISMATCH",4:"OCR_TEXT_HTML_MISMATCH"}
+        return {i:row(i+1,False) for i in indices}
+    ns={"pdf":pdf,"json":json,"fetch_ocr_pages":fake_request}
+    exec(compile(ast.Module(body=[funcs["perform_ocr"]],type_ignores=[]),"ocr-changed-error-review","exec"),ns)
+    assert list(ns["perform_ocr"](job,[1,3]))==[2,4]
+    assert calls==[(1,3)]
+    # A new full request after a previous failure can still not cause a
+    # second full request in the same click.
+    (d/"prepared.pdf").unlink()
+    for p in (2,4):
+        (d/f"ocr-translation-rebuild-v1-{p}.json").unlink()
+        (d/f"ocr-rendered-v2-{p}.pdf").unlink()
+    calls=[]
+    def failed_request(j,original,indices):
+        calls.append(tuple(indices))
+        return {i:row(i+1) for i in indices}
+    ns["fetch_ocr_pages"]=failed_request
+    try:
+        list(ns["perform_ocr"](job,[1,3]))
+    except MixedOCRCheck:
+        pass
+    else:
+        raise AssertionError("invalid fresh batch should not deliver")
+    assert calls==[(1,3)] and job["ocr_blocked_all"]
+print("OCR_EXPLICIT_RETRY_REVIEW_PASS")
+
+# Partial interrupted output is retained; the missing source pages carry the
+# specific incomplete code rather than a misleading physical-map code.
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    src=d/"original.pdf"
+    with pdf.open() as source:
+        source.new_page().insert_text((40,40),"One")
+        source.new_page().insert_text((40,40),"Two")
+        source.save(src)
+    job={"id":"partial-cut","mode":"translate","pages":(2,[0,1]),"dir":d,"file":src}
+    calls=[]
+    def partial_fetch(j,original,indices):
+        calls.append(tuple(indices))
+        if len(calls)==1:
+            j["model_result"]={"status":"incomplete"}
+            return {0:{"page":1,"visuals":[],"lines":[{"text":"First page","box":[20,20,600,200],
+                     "font_size":20,"color":"#000000","inside_visual":False}]}}
+        assert j["ocr_repair_codes"]=={2:"OCR_MODEL_INCOMPLETE"}
+        j["model_result"]={"status":"completed"}
+        return {1:{"page":2,"visuals":[],"lines":[{"text":"Second page","box":[20,20,600,200],
+                  "font_size":20,"color":"#000000","inside_visual":False}]}}
+    ns={"pdf":pdf,"json":json,"fetch_ocr_pages":partial_fetch}
+    exec(compile(ast.Module(body=[funcs["perform_ocr"]],type_ignores=[]),"ocr-partial-code-review","exec"),ns)
+    assert list(ns["perform_ocr"](job,[0,1]))==[1,2] and calls==[(0,1),(1,)]
+print("OCR_PARTIAL_CODE_REVIEW_PASS")
