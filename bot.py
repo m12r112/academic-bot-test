@@ -544,19 +544,27 @@ def perform_ocr(j, pages):
                 # another full request in the same click. An explicit retry
                 # using cached pages may correct once, irrespective of any
                 # changed error codes or page set.
-                if len(failed)==len(requested) and (not retry_from_failed_check or missing):
-                    j["ocr_blocked_all"]=True
-                    j["failure_phase"]="ocr_render"
-                    raise MixedOCRCheck(failed)
+                repair_failures=failed
+                deferred={}
+                if len(failed)==len(requested):
+                    # If the retry also fetched missing pages, correct only
+                    # cached failures that have not been sent in this click.
+                    repair_failures={p:code for p,code in failed.items() if retry_from_failed_check and p-1 not in missing}
+                    if not repair_failures:
+                        j["ocr_blocked_all"]=True
+                        j["failure_phase"]="ocr_render"
+                        raise MixedOCRCheck(failed)
+                    deferred={p:code for p,code in failed.items() if p not in repair_failures}
                 # One correction batch only, with actual page numbers and safe
                 # fixed reasons. Do not resend pages already reconstructed.
-                j["ocr_repair_codes"]=failed
-                repair=[p-1 for p in sorted(failed)]
+                j["ocr_repair_codes"]=repair_failures
+                repair=[p-1 for p in sorted(repair_failures)]
                 try:
                     store_batch(original,repair)
                 finally:
                     j.pop("ocr_repair_codes",None)
-                failed=yield from render_batch(original,repair)
+                repaired_failed=yield from render_batch(original,repair)
+                failed={**deferred,**repaired_failed}
                 if failed:
                     j["failure_phase"]="ocr_render"
                     raise MixedOCRCheck(failed)
