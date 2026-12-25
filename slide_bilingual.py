@@ -24,8 +24,9 @@ from html_pilot import PilotFailure
 AR=re.compile(r"[\u0600-\u06ff]")
 
 class SlideCopyCheck(PilotFailure):
-    def __init__(self, failures, diagnostics=None):
+    def __init__(self, failures, diagnostics=None, geometry_details=None):
         self.slide_diagnostics=diagnostics or {}
+        self.slide_geometry_details=geometry_details or {}
         self.slide_failures={int(p):str(c) for p,c in failures.items()}
         self.pages=tuple(sorted(self.slide_failures))
         super().__init__("slide_copy_check")
@@ -524,7 +525,7 @@ def _guided_style(page,b):
     if len(fragments)==1:
         b.pop("runs",None);return b
     requested=b.get("runs")
-    if not isinstance(requested,list):raise ValueError(f"slide_style_missing_b{b['source_id']}")
+    if not isinstance(requested,list):raise ValueError(f"slide_style_missing_b{b['_slide_block_index']}")
     used=set();styled=[]
     for run in requested:
         if not isinstance(run,dict) or not isinstance(run.get("arabic"),str) or not run["arabic"].strip():continue
@@ -534,7 +535,7 @@ def _guided_style(page,b):
             matches=[(sum(len(t) for t in expected.intersection(words(f["text"]))),f["style_id"]) for f in fragments if f["style_id"] not in used]
             if not matches or max(matches)[0]<=0:continue
             key=max(matches)[1]
-        if key in used or not 1<=key<=len(fragments):raise ValueError(f"slide_style_missing_b{b['source_id']}")
+        if key in used or not 1<=key<=len(fragments):raise ValueError(f"slide_style_missing_b{b['_slide_block_index']}")
         used.add(key)
         f=fragments[key-1]
         styled.append({**run,**f["style"],"original":f["text"],"style_id":key})
@@ -547,14 +548,14 @@ def _guided_style(page,b):
             pos=next((i for i,r in enumerate(styled) if r["style_id"]>key),len(styled))
             styled.insert(pos,marker);used.add(key)
     if used!=set(range(1,len(fragments)+1)):
-        raise ValueError(f"slide_style_missing_b{b['source_id']}")
+        raise ValueError(f"slide_style_missing_b{b['_slide_block_index']}")
     # Complete individually translated source fragments are authoritative.
     # Retain their model-provided Arabic order and exact native styles.
     for i,run in enumerate(styled[:-1]):
         if not run["arabic"].endswith((" ","\n")) and not styled[i+1]["arabic"].startswith((" ","\n",",",".","،","؛",":",")")):
             run["arabic"]+=" "
     b["arabic"]="".join(r["arabic"] for r in styled)
-    if not AR.search(b["arabic"]):raise ValueError(f"slide_style_missing_b{b['source_id']}")
+    if not AR.search(b["arabic"]):raise ValueError(f"slide_style_missing_b{b['_slide_block_index']}")
     b["runs"]=styled
     return b
 
@@ -897,9 +898,37 @@ def _render_arabic(page,out,payload):
         raise ValueError("slide_text_missing")
     return True
 
+def _geometry_diagnostic(rows,index):
+    """Small owner-only metadata from the provider reply; no raw document export."""
+    if not 1<=index<=len(rows) or not isinstance(rows[index-1],dict):
+        return None
+    row=rows[index-1]
+    value=row.get("original")
+    if not isinstance(value,str):return None
+    phrase=words(value)
+    if not phrase:return None
+    def safe_box(block):
+        box=block.get("box")
+        if (isinstance(box,list) and len(box)==4 and
+                all(type(v) in (int,float) and math.isfinite(v) and -2<=v<=1002 for v in box)):
+            return box
+        return None
+    matches=[]; count=0; exact=0
+    for n,block in enumerate(rows,1):
+        if not isinstance(block,dict) or not isinstance(block.get("original"),str):continue
+        tokens=words(block["original"])
+        occurrences=sum(tokens[pos:pos+len(phrase)]==phrase for pos in range(len(tokens)-len(phrase)+1))
+        if not occurrences:continue
+        count+=occurrences
+        exact+=int(tokens==phrase)
+        if len(matches)<8:
+            matches.append({"b":n,"box":safe_box(block)})
+    return {"b":index,"box":safe_box(row),"occurrences":count,"exact_blocks":exact,"matching_boxes":matches}
+
+
 def render_slide_pairs(source_path,destination,pages):
     """Atomic all-or-nothing output: EN1 AR1 EN2 AR2, etc."""
-    failures={};diagnostics={};translated=False
+    failures={};diagnostics={};geometry_details={};translated=False
     with pdf.open(source_path) as source,pdf.open() as out:
         for i,page in enumerate(source,1):
             if i not in pages:
@@ -919,9 +948,12 @@ def render_slide_pairs(source_path,destination,pages):
                     if 1<=n<=len(rows) and isinstance(rows[n-1],dict):
                         original=rows[n-1].get("original","")
                         if isinstance(original,str):diagnostics[i]=" ".join(original.split())[:140]
+                        if code.startswith("slide_geometry_missing_b"):
+                            meta=_geometry_diagnostic(rows,n)
+                            if meta is not None:geometry_details[i]=meta
                 out.delete_pages(from_page=before,to_page=len(out)-1)
         if failures:
-            raise SlideCopyCheck(failures,diagnostics)
+            raise SlideCopyCheck(failures,diagnostics,geometry_details)
         if len(out)!=len(source)*2:
             raise SlideCopyCheck({1:"slide_page_map"})
         if not translated:
