@@ -781,6 +781,36 @@ with tempfile.TemporaryDirectory() as d:
         raise AssertionError("missing page must not be delivered")
     assert not (d/"bad.pdf").exists()
     assert parse_slide_reply('{"pages":[{"page":1,"blocks":[]},{"page":2,"blocks":',2)=={1:{"page":1,"blocks":[]}}
+    # A bad optional target must not discard an otherwise valid page.
+    bad_targets=({**boxes[0],"target":[0,0,5,5]}, {**boxes[0],"target":[0,0,1001]},
+                 {**boxes[0],"target":[0,0,1000,1000]})
+    from slide_bilingual import _rect,_target_rect
+    with pdf.open(original) as doc:
+        page=doc[0]
+        r=_rect(page,boxes[0]["box"])
+        assert all(_target_rect(page,b,r)==r for b in bad_targets)
+        assert _rect(page,[-1,10.5,1001,50]).x0==0
+        assert _rect(page,[-1,10.5,1001,50]).x1==page.rect.width
+        for invalid in ([500,10,20,50],[-50,10,20,50],[0,0,1],[0,0,0,0]):
+            try:
+                _rect(page,invalid)
+            except ValueError as exc:
+                assert str(exc)=="slide_source_box"
+            else:
+                raise AssertionError("unsafe source box accepted")
+    alternate={1:{"page":1,"blocks":[bad_targets[0],boxes[1]]},2:payload[2]}
+    render_slide_pairs(original,d/"target-repaired.pdf",alternate)
+    with pdf.open(d/"target-repaired.pdf") as out:
+        assert len(out)==4 and out[0].get_pixmap().samples==original_pixels[0]
+        assert "Types of Cartilage" not in out[1].get_text()
+    impossible={1:{"page":1,"blocks":[{**boxes[0],"box":[900,20,100,50]},boxes[1]]},2:payload[2]}
+    try:
+        render_slide_pairs(original,d/"unsafe.pdf",impossible)
+    except SlideCopyCheck as exc:
+        assert exc.slide_failures=={1:"slide_source_box"}
+    else:
+        raise AssertionError("unsafe erase must not be delivered")
+    assert not (d/"unsafe.pdf").exists()
 print("SLIDE_PAIR_RENDER_PASS")
 
 # Exercise offer and translation dispatch without importing the bot or any
