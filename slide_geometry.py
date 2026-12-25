@@ -27,8 +27,18 @@ def plain_native(page):
 
 def native_words(page):
     result=[]
+    # PDF text can be invisible or painted over by a full-slide image.
+    # Such text cannot supersede the visible image's locally measured words.
+    trace=[(pdf.Rect(t["bbox"]),t["seqno"]) for t in page.get_texttrace()
+           if t.get("opacity",1)>0 and t.get("type",0)!=3 and "seqno" in t]
+    cover=[(i,pdf.Rect(box)) for i,(kind,box,*_) in enumerate(page.get_bboxlog()) if kind=="fill-image"]
     for x0,y0,x1,y1,t,b,l,_ in page.get_text("words"):
         r=pdf.Rect(x0,y0,x1,y1)
+        if r.is_empty:continue
+        visible=any((r&q).get_area()>.35*r.get_area() and not any(
+            j>seq and (r&im).get_area()>=.90*r.get_area() for j,im in cover)
+            for q,seq in trace)
+        if not visible:continue
         if page.rotation:
             r=r*page.rotation_matrix
         for token in words(t):
@@ -115,23 +125,29 @@ def locate(page, rows, detected, image=None):
                 # word box or drops a short second line. Re-read only the
                 # nearby crop, independently of the approximate coordinates.
                 hpx,wpx=image.shape[:2]
-                near=(hint+pdf.Rect(-.025*w,-.026*h,.025*w,.026*h))&page.rect
-                x0,y0=int(near.x0*wpx/w),int(near.y0*hpx/h)
-                x1,y1=int(np.ceil(near.x1*wpx/w)),int(np.ceil(near.y1*hpx/h))
-                crop=image[y0:y1,x0:x1]
-                if min(crop.shape[:2])>=5:
+                # Try bounded alternate local views only for a weak/missing
+                # match. No network request and no guessed erase boxes.
+                attempts=((.025,.026,6),(.04,.04,11),(.04,.04,7))
+                solved=False
+                for ax,ay,psm in attempts:
+                    near=(hint+pdf.Rect(-ax*w,-ay*h,ax*w,ay*h))&page.rect
+                    x0,y0=int(near.x0*wpx/w),int(near.y0*hpx/h)
+                    x1,y1=int(np.ceil(near.x1*wpx/w)),int(np.ceil(near.y1*hpx/h))
+                    crop=image[y0:y1,x0:x1]
+                    if min(crop.shape[:2])<5:continue
                     region=pdf.Rect(x0*w/wpx,y0*h/hpx,x1*w/wpx,y1*h/hpx)
-                    local=raster_words(crop,region,6)
+                    local=raster_words(crop,region,psm)
                     try:
-                        mapped,_=locate(page,[(hint,b)],local)
+                        mapped,local_used=locate(page,[(hint,b)],local)
                         newrect,nblock,newregions=mapped[0]
-                        if newregions and newrect.get_area()<max(1.8*original_area,1):
-                            # Keep used marks for the original page scan so
-                            # residual checking still recognizes these words.
+                        local_weight=sum(len(local[k][0]) for k in local_used)
+                        if (newregions and local_weight>=max(weight*.90,sum(map(len,expected))*.63)
+                                and newrect.get_area()<max(1.8*original_area,1)):
                             matches[i]=(found,newregions)
-                            continue
+                            solved=True;break
                     except ValueError:
                         pass
+                if solved:continue
         if found and image is not None and not b.get("keep"):
             for k,(value,r,group,conf) in enumerate(detected):
                 if k in used or value not in (":",";"):continue
@@ -141,7 +157,7 @@ def locate(page, rows, detected, image=None):
         if not found or weight<max(1,sum(map(len,expected))*.63):
             if b.get("keep"):
                 used.difference_update(found);matches[i]=[];continue
-            raise ValueError("slide_geometry_missing")
+            raise ValueError(f"slide_geometry_missing_b{i+1}")
         matches[i]=found
     for i,(hint,b) in enumerate(rows):
         found=matches[i]
