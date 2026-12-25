@@ -17,6 +17,18 @@ def slide_layout(doc):
         abs(p.rect.width-w)<2 and abs(p.rect.height-h)<2 for p in doc)
 
 
+def mixed_rebuilt(doc):
+    return bool(doc and ((doc.metadata or {}).get("keywords") or "").startswith("academic-ocr-rebuilt:"))
+
+
+def is_reconstructed_page(page):
+    """Only pages rebuilt by mixed-document OCR use the new layout rules."""
+    doc=page.parent
+    words=((doc.metadata or {}).get("keywords") or "") if doc else ""
+    prefix="academic-ocr-rebuilt:"
+    return bool(words.startswith(prefix) and str(page.number+1) in words[len(prefix):].split(","))
+
+
 def is_slide_pdf(path):
     with pdf.open(path) as doc:
         return slide_layout(doc)
@@ -106,3 +118,4 @@ def save_translation(parts, path):
             with pdf.open(stream=stream.getvalue(), filetype="pdf") as section:
                 doc.insert_pdf(section)
         doc.save(path)
+
