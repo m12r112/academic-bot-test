@@ -598,15 +598,36 @@ def _native_style(page,regions,b):
         b.pop("runs",None)
     return b
 
-def _safe_erase_rect(page,rect,other_regions):
+def _safe_erase_rect(page,rect,other_regions,pads=(2.6,1.3,0)):
     # A padded mask may collide with a neighboring label even though their
     # independently measured glyph boxes do not. Reduce only the padding.
     # A real overlap is still rejected.
-    for pad in (2.6,1.3,0):
+    for pad in pads:
         q=(rect+pdf.Rect(-pad,-pad,pad,pad))&page.rect
         if not any((q&r).get_area()>.2*r.get_area() for r in other_regions):
             return q
     raise ValueError("slide_box_overlap")
+
+def _erase_local(image, page, region, neighbors, colors, block, narrow=False):
+    """Retry on a fresh image crop; do not commit a partially painted mask."""
+    pads=(1.3,0) if narrow else (2.6,1.3,0)
+    q=_safe_erase_rect(page,region,neighbors,pads=pads)
+    x0,y0,x1,y1=_pixels(q,image.shape,page.rect)
+    before=image[y0:y1,x0:x1].copy()
+    try:
+        if len(colors)==1:
+            color=_background_color(image,q,page.rect,colors[0])
+            erase_text(image,q,page.rect,color,glyph_only=True)
+            if not block.get("runs"):block["color"]=color
+        else:
+            for color in colors:
+                roi=image[y0:y1,x0:x1].astype(np.float32)
+                if (np.linalg.norm(roi-_rgb(color),axis=2)<55).sum()<5:continue
+                erase_text(image,q,page.rect,color,glyph_only=True)
+    except (ValueError,RuntimeError):
+        image[y0:y1,x0:x1]=before
+        raise
+
 
 def _expanded_native_target(page,target,rect,other_regions,image,centered=False):
     # Keep the same panel and anchor. Inspect the already-cleaned background
@@ -712,10 +733,12 @@ def _text_story(b,size,archive):
             key=(int(c[1:],16),size,bool(r.get("bold",b.get("bold"))),bool(r.get("italic",b.get("italic"))),bool(r.get("serif",b.get("serif"))),0)
             parts.append('<span style="'+style_css(key)+'">'+escape(r["arabic"]).replace("\n","<br>")+"</span>")
         if parts:body="".join(parts)
-    html='<div dir="rtl" style="'+style+';text-align:'+align+';margin:0;padding:0">'+body+"</div>"
+    direction="ltr" if b.get("_fallback_reference") else "rtl"
+    if direction=="ltr":align="left"
+    html='<div dir="'+direction+'" style="'+style+';text-align:'+align+';margin:0;padding:0">'+body+"</div>"
     return pdf.Story(html,user_css=font_css(archive)+"\nbody,div {margin:0;padding:0;line-height:1.05}",archive=archive)
 
-def _render_arabic(page,out,payload):
+def _render_arabic(page,out,payload,*,narrow=False):
     rows=_layout_blocks(page,payload)
     if not any(not b.get("keep",False) for _,b in rows):
         out.insert_pdf(page.parent,from_page=page.number,to_page=page.number)
@@ -770,8 +793,9 @@ def _render_arabic(page,out,payload):
     else:
         for rect,b,regions in located:
             if b.get("keep",False):continue
-            for q in regions:
-                try:q=_safe_erase_rect(page,q,[r for _,other,rs in located if other is not b for r in rs])
+            for region in regions:
+                neighbors=[r for _,other,rs in located if other is not b for r in rs]
+                try:q=_safe_erase_rect(page,region,neighbors)
                 except ValueError as error:
                     raise ValueError(f"slide_box_overlap_b{b['_slide_block_index']}") from error
                 if b.get("color") is None:
@@ -789,18 +813,11 @@ def _render_arabic(page,out,payload):
                             run["color"]=_background_color(image,sample,page.rect,None)
                         else:raise ValueError("slide_color")
                 colors=list(dict.fromkeys([b["color"]]+[r["color"] for r in b.get("runs",[]) if isinstance(r,dict) and isinstance(r.get("color"),str)]))
-                if len(colors)==1:
-                    color=_background_color(image,q,page.rect,colors[0])
-                    if not b.get("runs"):b["color"]=color
-                    erase_text(image,q,page.rect,color,glyph_only=True)
-                else:
-                    # For a multicolored sentence, remove each actual source
-                    # ink separately, leaving other colors alone.
-                    x0,y0,x1,y1=_pixels(q,image.shape,page.rect)
-                    for color in colors:
-                        roi=image[y0:y1,x0:x1].astype(np.float32)
-                        if (np.linalg.norm(roi-_rgb(color),axis=2)<55).sum()<5:continue
-                        erase_text(image,q,page.rect,color,glyph_only=True)
+                try:_erase_local(image,page,region,neighbors,colors,b,narrow=narrow)
+                except ValueError as error:
+                    if str(error)=="slide_mask_uncertain":
+                        raise ValueError(f"slide_mask_uncertain_b{b['_slide_block_index']}") from error
+                    raise
         verify_clean(image,page,detected,located,used,[r for r,b,_ in located if b.get("keep",False)])
     for rect,b,regions in located:
         b=dict(b)
@@ -926,9 +943,83 @@ def _geometry_diagnostic(rows,index):
     return {"b":index,"box":safe_box(row),"occurrences":count,"exact_blocks":exact,"matching_boxes":matches}
 
 
-def render_slide_pairs(source_path,destination,pages):
+def slide_mask_failure(code):
+    return str(code).startswith(("slide_mask_uncertain","slide_residual_english"))
+
+
+def slide_repairable(code):
+    return str(code).startswith(("slide_mask_uncertain","slide_residual_english",
+        "slide_geometry_missing","slide_box_overlap","slide_source_box",
+        "slide_color","slide_text_fit","slide_text_overlap","slide_style_missing"))
+
+
+def _render_below(page,out,payload):
+    """Non-destructive last resort. Independently validate content coverage."""
+    rows=_layout_blocks(page,payload)
+    scale=min(2.,2200/max(page.rect.width,page.rect.height))
+    pm=page.get_pixmap(matrix=pdf.Matrix(scale,scale),colorspace=pdf.csRGB,alpha=False)
+    image=np.array(Image.frombytes("RGB",(pm.width,pm.height),pm.samples))
+    native=native_words(page)
+    detected=raster_words(image,page.rect)
+    detected=[x for x in detected if not any((x[1]&n[1]).get_area()>.5*x[1].get_area() for n in native)]+native
+    located,used=locate(page,rows,detected,image)
+    kept=[r for r,b,_ in located if b.get("keep",False)]
+    _native_coverage(page,[(r,b) for r,b,_ in located])
+    # Same high-confidence visible source text as verify_clean, except the
+    # original is intentionally retained. Never accept unassigned English.
+    for k,(token,r,_,confidence) in enumerate(detected):
+        if k in used or confidence<75 or len(token)<3 or not token.isalpha():continue
+        if any((r&q).get_area()>.25*r.get_area() for q in kept):continue
+        raise ValueError("slide_text_missing")
+    blocks=[(r,b) for r,b,rs in located if not b.get("keep",False) and rs]
+    if not blocks or len(blocks)!=sum(not b.get("keep",False) for _,b in rows):
+        raise ValueError("slide_text_missing")
+    archive=pdf.Archive()
+    w,h=page.rect.width,page.rect.height
+    margin=max(18,min(36,w*.035))
+    header={"arabic":"الترجمة العربية للسلايد أعلاه","color":"#173451","bold":True,"align":"right"}
+    items=[(header,max(16,min(23,w/40)))]
+    for r,b in sorted(blocks,key=lambda rb:(round(rb[0].y0/12),rb[0].x0)):
+        # An English reference is included only as a small unobtrusive key
+        # to pair a diagram label/paragraph with its Arabic translation.
+        items.append(({"arabic":b["original"],"color":"#475569","align":"left","_fallback_reference":True},max(12,min(16,w/55))))
+        color=_normalize_color(b.get("color"))
+        if color is None or np.dot(_rgb(color),[.2126,.7152,.0722])>155:color="#172033"
+        items.append(({**b,"runs":[],"color":color,"align":"right"},max(16,min(22,w/44))))
+    measured=[]
+    total=h+margin
+    for item,size in items:
+        with pdf.open() as probe:
+            trial=probe.new_page(width=w,height=3000)
+            box=pdf.Rect(margin,0,w-margin,3000)
+            spare,_=trial.insert_htmlbox(box,_text_story(item,size,archive),scale_low=1)
+            expected=Counter(_compact(item["arabic"]))
+            actual=Counter(_compact(trial.get_text()))
+            if spare<0 or any(actual[c]<n for c,n in expected.items()):
+                raise ValueError("slide_text_fit")
+            height=3000-spare+5
+        measured.append((item,size,height))
+        total+=height+6
+    total+=margin
+    if total>14000:raise ValueError("slide_text_fit")
+    dest=out.new_page(width=w,height=total)
+    # Source pixels remain untouched; use the original page as a PDF form.
+    dest.show_pdf_page(pdf.Rect(0,0,w,h),page.parent,page.number,keep_proportion=False)
+    y=h+margin
+    for item,size,height in measured:
+        box=pdf.Rect(margin,y,w-margin,y+height)
+        spare,_=dest.insert_htmlbox(box,_text_story(item,size,archive),scale_low=1)
+        actual=Counter(_compact(dest.get_text(clip=box)))
+        if spare<0 or any(actual[c]<n for c,n in Counter(_compact(item["arabic"])).items()):
+            raise ValueError("slide_text_fit")
+        y+=height+6
+    return True
+
+
+def render_slide_pairs(source_path,destination,pages,*,fallback_pages=(),fallback_payloads=None):
     """Atomic all-or-nothing output: EN1 AR1 EN2 AR2, etc."""
-    failures={};diagnostics={};geometry_details={};translated=False
+    failures={};diagnostics={};geometry_details={};translated=False;fallback_used=[]
+    fallback_payloads=fallback_payloads or {}
     with pdf.open(source_path) as source,pdf.open() as out:
         for i,page in enumerate(source,1):
             if i not in pages:
@@ -937,8 +1028,26 @@ def render_slide_pairs(source_path,destination,pages):
             before=len(out)
             out.insert_pdf(source,from_page=i-1,to_page=i-1)
             try:
-                translated=_render_arabic(page,out,pages[i]) or translated
+                try:
+                    translated=_render_arabic(page,out,pages[i]) or translated
+                except ValueError as error:
+                    if not slide_mask_failure(str(error)):raise
+                    if len(out)>before+1:out.delete_pages(from_page=before+1,to_page=len(out)-1)
+                    # New rendering starts with untouched source pixels.
+                    try:translated=_render_arabic(page,out,pages[i],narrow=True) or translated
+                    except ValueError as second:
+                        if not slide_mask_failure(str(second)):raise
+                        raise second
             except (ValueError,RuntimeError,TypeError,KeyError) as error:
+                if i in fallback_pages and (slide_mask_failure(str(error)) or i in fallback_payloads):
+                    if len(out)>before+1:out.delete_pages(from_page=before+1,to_page=len(out)-1)
+                    try:
+                        translated=_render_below(page,out,fallback_payloads.get(i,pages[i])) or translated
+                        fallback_used.append(i)
+                        continue
+                    except (ValueError,RuntimeError,TypeError,KeyError):
+                        # A fallback cannot weaken completeness checks.
+                        pass
                 code=str(error)
                 failures[i]=code if code.startswith("slide_") and len(code)<50 else "slide_render"
                 match=re.search(r"_b(\d+)$",code)
@@ -959,3 +1068,4 @@ def render_slide_pairs(source_path,destination,pages):
         if not translated:
             raise SlideCopyCheck({1:"slide_text_missing"})
         out.save(destination,garbage=4,deflate=True,deflate_images=True,deflate_fonts=True,use_objstms=1)
+    return fallback_used
