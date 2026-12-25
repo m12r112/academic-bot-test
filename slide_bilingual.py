@@ -55,10 +55,13 @@ Each box is [left, top, right, bottom], NOT [x, y, width, height]. Use normalize
 0--1000 integers relative to its own page, top-left origin. Before responding ensure
 0 <= left < right <= 1000 and 0 <= top < bottom <= 1000 for every box.
 For EVERY translatable text element, use one tightly fitted erase box covering all
-original glyphs including antialias margins, but excluding photos, arrows, border
+original glyphs including 2–3 normalized units of antialias margin where available,
+but excluding photos, arrows, border
 lines, bullets and decorative graphics. Never use a whole panel or page as an erase
 box. Separate neighboring columns, individual table cells, list items, labels, and
-different text colors. Preserve paragraph meaning and exact numbers.
+different text colors. Sample actual foreground color: white text on dark panels
+must not be reported as black. For dense small labels leave a narrow background
+margin without touching nearby artwork. Preserve paragraph meaning and exact numbers.
 The optional target is a safe text area within the same original panel/cell, centered
 around or overlapping the erase box (at least 20% of the erase area); use a little
 adjacent space only when free. If unsure, omit target entirely; do not guess a
@@ -226,9 +229,19 @@ def erase_text(image, rect, page_rect, color):
         # reconstruct its local gradient from unpainted edge/background pixels.
         # Fill the tight detected ink footprint, not the entire text cell.
         # This catches faint antialiasing without flattening the colored panel.
-        mask=np.asarray(Image.fromarray(mask.astype(np.uint8)*255).filter(ImageFilter.MaxFilter(5)))>0
-        if mask.mean()>.86:
-            raise ValueError("slide_mask_uncertain")
+        ink=Image.fromarray(mask.astype(np.uint8)*255)
+        expanded=np.asarray(ink.filter(ImageFilter.MaxFilter(5)))>0
+        if expanded.mean()>.86:
+            # On a tightly bounded small label, dilation can cover nearly
+            # every pixel even though the undilated ink and background are
+            # well separated. Reduce dilation only with strong, uniform
+            # background evidence; never relax the textured-image checks.
+            if inner_variation>=28 or far.mean()<.35:
+                raise ValueError("slide_mask_uncertain")
+            expanded=np.asarray(ink.filter(ImageFilter.MaxFilter(3)))>0
+            if expanded.mean()>.86:
+                expanded=mask
+        mask=expanded
         yy,xx=np.nonzero(mask)
         ix0,ix1,iy0,iy1=xx.min(),xx.max()+1,yy.min(),yy.max()+1
         width=src.shape[1]
