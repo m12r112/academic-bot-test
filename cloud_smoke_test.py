@@ -1053,3 +1053,37 @@ with pdf.open() as sample:
     found,_=geo.locate(page,[(hint,{"original":"Marrow spaces"})],global_words,pixels)
     assert found[0][0].y0<104 and found[0][0].y1>115
 print("SLIDE_SMALL_MULTILINE_RECOVERY_PASS")
+
+# Regression: tight ownership, dark banners, local reservations and short token verification.
+import pymupdf as p
+import slide_geometry as g
+import numpy as np
+from PIL import Image,ImageDraw,ImageFont
+with p.open() as d:
+ page=d.new_page(width=960,height=540)
+ rows=[(p.Rect(590,246,850,272),{'original':'Irregular marrow spaces'}),(p.Rect(560,275,618,309),{'original':'Marrow spaces'})]
+ det=[('irregular',p.Rect(600,250,672,268),(1,1),95),('marrow',p.Rect(675,250,736,268),(1,1),95),
+      ('marrow',p.Rect(565,278,612,291),(2,1),96),('spaces',p.Rect(565,293,612,306),(2,2),96)]
+ located,used=g.locate(page,rows,det)
+ assert located[0][0].y1 <= 272 and located[1][0].y0>=275 and (located[0][0]&located[1][0]).is_empty
+ det.append(('spaces',p.Rect(745,250,810,268),(1,1),95))
+ located,used=g.locate(page,rows,det)
+ assert len(used)==5 and located[0][0].x1>=810 and located[1][0].y0>=275
+ print('TIGHT_OWNERSHIP_BOTH_CASES_PASS')
+ image=Image.new("RGB",(1920,1080),(250,250,250));pen=ImageDraw.Draw(image)
+ pen.rectangle((780,300,1100,420),fill=(20,56,85))
+ pen.text((810,330),"FIBRES",font=ImageFont.truetype("DejaVuSans-Bold.ttf",48),fill="white")
+ pixels=np.array(image);before=pixels.copy()
+ h=p.Rect(402,168,530,197)
+ located,used=g.locate(page,[(h,{"original":"FIBRES"})],[],pixels)
+ assert (located[0][0]&h).get_area()>0 and np.array_equal(pixels,before)
+ print('DARK_WHITE_FIBRES_REAL_OCR_PASS')
+ used=set();g._mark_covered_tokens(used,det,[p.Rect(564,277,613,307)],['marrow','spaces'])
+ assert used=={2,3}
+ print('MARK_COVERED_PASS')
+ original=g.raster_words
+ try:
+  g.raster_words=lambda *args,**kw:[('fibre',p.Rect(411,173,505,193),(1,1),98)]
+  assert g._re_read_local(page,h,{'original':'FIBRES'},['fibres'],pixels,0) is None
+ finally:g.raster_words=original
+ print('STRICT_SHORT_LOCAL_PASS')
