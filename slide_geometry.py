@@ -80,12 +80,150 @@ def _similar(a,b):
 def _dist(a,b):
     return max(0,a.x0-b.x1,b.x0-a.x1), max(0,a.y0-b.y1,b.y0-a.y1)
 
+def _edge_fill(crop):
+    """Median border color of a crop for OCR padding only (never written to slide)."""
+    top,bot,left,right=crop[0],crop[-1],crop[:,0],crop[:,-1]
+    edges=np.concatenate([top,bot,left,right],axis=0)
+    med=np.median(edges,axis=0)
+    if crop.ndim==3:
+        return tuple(int(v) for v in np.rint(med))
+    return int(round(float(med)))
+
+def _upscale_for_ocr(crop, min_height=96, max_scale=3):
+    hpx=crop.shape[0]
+    if hpx>=min_height or hpx<=0:
+        return crop,1
+    scale=min(max_scale,max(2,int(np.ceil(min_height/hpx))))
+    im=Image.fromarray(crop)
+    resized=im.resize((im.width*scale,im.height*scale),Image.BICUBIC)
+    return np.array(resized),scale
+
+def _local_ocr_views(image, near, page_rect, *, contrast_only=False, psms=(6,)):
+    """Yield (ocr_array, mapped_region, psm) detection views for a local crop.
+    All preprocessing (upscale, edge-median padding, polarity inversion, contrast
+    thresholding) is strictly OCR input and never modifies the output slide."""
+    hpx,wpx=image.shape[:2]
+    w,h=page_rect.width,page_rect.height
+    x0,y0=int(near.x0*wpx/w),int(near.y0*hpx/h)
+    x1,y1=int(np.ceil(near.x1*wpx/w)),int(np.ceil(near.y1*hpx/h))
+    crop=image[y0:y1,x0:x1]
+    if min(crop.shape[:2])<5:
+        return
+    scaled,scale=_upscale_for_ocr(crop)
+    border=16
+
+    def mapped_region():
+        return pdf.Rect((x0-border/scale)*w/wpx,(y0-border/scale)*h/hpx,
+                        (x1+border/scale)*w/wpx,(y1+border/scale)*h/hpx)
+
+    if not contrast_only:
+        edge_color=_edge_fill(scaled)
+        padded=np.array(ImageOps.expand(Image.fromarray(scaled),border=border,fill=edge_color))
+        reg=mapped_region()
+        for psm in psms:
+            yield padded,reg,psm
+
+    gray=np.array(Image.fromarray(scaled).convert("L"))
+    med=float(np.median(gray))
+    hi=float(np.percentile(gray,95))
+    lo=float(np.percentile(gray,5))
+    # Decide primary polarity from background vs ink contrast. Dark/colored
+    # banners (e.g., white text on navy/teal) often have brighter ink than bg.
+    bright_ink=(med<120) or ((hi-med)>(med-lo)*1.15 and hi>200)
+    polarities=(255-gray,gray) if bright_ink else (gray,255-gray)
+    reg=mapped_region()
+    # Try primary polarity first across thresholds; only try opposite polarity
+    # as a fallback for tinted/mid-tone diagram banners.
+    for idx,g in enumerate(polarities):
+        cuts=(100,150,75) if idx==0 else (110,80)
+        for cut in cuts:
+            bitmap=Image.fromarray(np.uint8(np.where(g<cut,0,255)))
+            bitmap=ImageOps.expand(bitmap,border=border,fill=255)
+            yield np.array(bitmap),reg,psms[0]
+
+def _match_phrase(hint, expected, detected, excluded, w, h, max_dx, max_dy):
+    """Find best coherent token assignment without mutating `excluded`."""
+    found=[]; groups=set(); local_used=set()
+    for token in expected:
+        candidates=[]
+        for k,(value,r,group,conf) in enumerate(detected):
+            if k in excluded or k in local_used:continue
+            similarity=_similar(token,value)
+            if similarity<.72:continue
+            dx,dy=_dist(r,hint)
+            if dx>max_dx or dy>max_dy:continue
+            cx=abs((r.x0+r.x1-hint.x0-hint.x1)/2)/w
+            cy=abs((r.y0+r.y1-hint.y0-hint.y1)/2)/h
+            score=similarity*4-(dx/w+dy/h)*7-(cx+cy)*.45+(.3 if group in groups else 0)+conf/900
+            candidates.append((score,k))
+        if candidates:
+            k=max(candidates)[1]
+            local_used.add(k);found.append(k);groups.add(detected[k][2])
+    weight=sum(len(detected[k][0]) for k in found)
+    return found,weight
+
+def _mark_covered_tokens(used, detected, newregions, expected):
+    """Mark global tokens covered by an accepted local re-read so neighboring
+    phrases cannot claim the same physical label."""
+    if not expected:
+        return
+    for k,(value,r,_,_) in enumerate(detected):
+        if k in used:continue
+        if not any(_similar(tok,value)>=.72 for tok in expected):continue
+        if any((r&nr).get_area()>=.45*max(1e-6,min(r.get_area(),nr.get_area())) for nr in newregions):
+            used.add(k)
+
+def _re_read_local(page, hint, b, expected, image, base_weight):
+    """Unified local crop re-read using edge-median padding, upscaling, and
+    polarity-aware contrast views. Does not relax lexical verification."""
+    w,h=page.rect.width,page.rect.height
+    original_area=hint.get_area()
+    attempts=((.015,.018,(6,)),(.012,.045,(6,)),(.025,.028,(6,)),(.04,.045,(11,7)))
+    if len(expected)<=5:
+        attempts=((.008,.010,(6,)),)+attempts
+    minimum=.83 if len(expected)<=5 else .63
+    needed_weight=max(base_weight*.90,sum(map(len,expected))*minimum)
+    best=None
+    for ax,ay,psms in attempts:
+        near=(hint+pdf.Rect(-ax*w,-ay*h,ax*w,ay*h))&page.rect
+        if near.width<2 or near.height<2:continue
+        for ocr_img,region,psm in _local_ocr_views(image,near,page.rect,contrast_only=False,psms=psms):
+            local=raster_words(ocr_img,region,psm)
+            if not local:continue
+            try:
+                mapped,local_used=locate(page,[(hint,b)],local)
+            except ValueError:
+                continue
+            newrect,_,newregions=mapped[0]
+            if not newregions:continue
+            local_weight=sum(len(local[k][0]) for k in local_used)
+            # Every matched rect must lie inside the local crop (unclipped).
+            inside=all(r.x0>near.x0+.5 and r.x1<near.x1-.5 and
+                       r.y0>near.y0+.5 and r.y1<near.y1-.5 for r in newregions)
+            complete_short=(len(expected)>5 or (len(local_used)==len(expected) and inside))
+            area_ok=(newrect.get_area()<max(2.2*original_area,1.0)
+                     or (inside and newrect.get_area()<=1.05*near.get_area()))
+            if complete_short and local_weight>=needed_weight and area_ok:
+                # Reject a border-swallowing reading if lines overlap heavily or
+                # a single line towers over the hint; prefer tightest clean view.
+                lines_overlap=any((a&c).get_area()>.15*min(a.get_area(),c.get_area())
+                                  for idx,a in enumerate(newregions) for c in newregions[idx+1:])
+                tall_single=any(r.height>max(24,hint.height*.95) for r in newregions) if len(newregions)>=2 else False
+                conf=sum(local[k][3] for k in local_used)/max(1,len(local_used))
+                score=(not lines_overlap and not tall_single, -newrect.get_area(), conf)
+                if best is None or score>best[0]:
+                    best=(score,newregions)
+                if not lines_overlap and not tall_single and conf>=80:
+                    return newregions
+    return best[1] if best is not None else None
+
 def locate(page, rows, detected, image=None):
     """Match model's source words to independently measured text boxes.
     Only these measured coordinates may be used for erase masks."""
     used=set(); results=[]
     w,h=page.rect.width,page.rect.height
-    # Process more distinctive longer text first; repeated short labels use proximity.
+    # Process more distinctive longer text first; repeated short labels use
+    # tight proximity first so farther phrases cannot steal their tokens.
     order=sorted(range(len(rows)),key=lambda i: -sum(len(t) for t in words(rows[i][1]["original"])))
     matches={}
     for i in order:
@@ -94,82 +232,59 @@ def locate(page, rows, detected, image=None):
             # Numeric markers and punctuation may remain unchanged.
             if b.get("keep"): matches[i]=[];continue
             raise ValueError("slide_geometry_missing")
-        found=[]; groups=set()
-        for token in expected:
-            candidates=[]
-            for k,(value,r,group,conf) in enumerate(detected):
-                if k in used:continue
-                similarity=_similar(token,value)
-                if similarity<.72:continue
-                dx,dy=_dist(r,hint)
-                if dx>w*.18 or dy>h*.16:continue
-                # Center distance matters when repeated words occur in one column.
-                cx=abs((r.x0+r.x1-hint.x0-hint.x1)/2)/w
-                cy=abs((r.y0+r.y1-hint.y0-hint.y1)/2)/h
-                score=similarity*4-(dx/w+dy/h)*7-(cx+cy)*.45+(.3 if group in groups else 0)+conf/900
-                candidates.append((score,k))
-            if candidates:
-                k=max(candidates)[1];used.add(k);found.append(k);groups.add(detected[k][2])
-        weight=sum(len(detected[k][0]) for k in found)
+        target_weight=sum(map(len,expected))
+        # Prefer tight proximity first so repeated words (e.g. callout vs list)
+        # never steal tokens from a closer phrase before checking full match.
+        found,weight=_match_phrase(hint,expected,detected,used,w,h,w*.075,h*.075)
+        if weight<target_weight*.95:
+            # Never let a wide fallback steal tokens that lie strictly inside
+            # another phrase's tight box and lexically belong to that phrase.
+            reserved=set(used)
+            for j,(ohint,ob) in enumerate(rows):
+                if j==i:continue
+                oexp=words(ob["original"])
+                if not oexp:continue
+                for k,(val,r,_,_) in enumerate(detected):
+                    if k in reserved:continue
+                    dx,dy=_dist(r,ohint)
+                    if dx<=w*.075 and dy<=h*.075 and any(_similar(t,val)>=.72 for t in oexp):
+                        reserved.add(k)
+            wide_found,wide_weight=_match_phrase(hint,expected,detected,reserved,w,h,w*.18,h*.16)
+            if wide_weight>weight:
+                found,weight=wide_found,wide_weight
         # A missing short OCR word is tolerable only if enough of the source
         # phrase is localized, and the post-erasure visual check still passes.
         if image is not None:
             original_area=hint.get_area()
             measured=pdf.Rect()
             for k in found:measured|=detected[k][1]
-            weak=(weight<sum(map(len,expected))*.95 or
+            low_conf=any(detected[k][3]<65 for k in found)
+            overlap_err=(len(found)>=2 and any(
+                detected[a][2]!=detected[b_][2] and
+                (detected[a][1]&detected[b_][1]).get_area()>.15*min(detected[a][1].get_area(),detected[b_][1].get_area())
+                for idx,a in enumerate(found) for b_ in found[idx+1:]))
+            weak=(not found or weight<target_weight*.95 or low_conf or overlap_err or
                   measured.get_area()>1.35*original_area or measured.height>1.35*hint.height or
                   any(detected[k][1].get_area()>1.5*original_area for k in found))
             if weak:
-                # The sparse page OCR sometimes includes a panel border in a
-                # word box or drops a short second line. Re-read only the
-                # nearby crop, independently of the approximate coordinates.
-                hpx,wpx=image.shape[:2]
-                # Try bounded alternate local views only for a weak/missing
-                # match. No network request and no guessed erase boxes.
-                attempts=((.025,.026,6),(.04,.04,11),(.04,.04,7))
-                if len(expected)<=5:
-                    attempts=((.005,.005,6),(.012,.018,6),(.005,.045,6),(.012,.045,6))+attempts
-                solved=False
-                for ax,ay,psm in attempts:
-                    near=(hint+pdf.Rect(-ax*w,-ay*h,ax*w,ay*h))&page.rect
-                    x0,y0=int(near.x0*wpx/w),int(near.y0*hpx/h)
-                    x1,y1=int(np.ceil(near.x1*wpx/w)),int(np.ceil(near.y1*hpx/h))
-                    crop=image[y0:y1,x0:x1]
-                    if min(crop.shape[:2])<5:continue
-                    # Isolate small callouts from neighboring artwork. A white
-                    # margin is OCR input only, never written to the slide.
-                    border=12 if len(expected)<=5 else 0
-                    if border:
-                        crop=np.array(ImageOps.expand(Image.fromarray(crop),border=border,fill="white"))
-                    region=pdf.Rect((x0-border)*w/wpx,(y0-border)*h/hpx,(x1+border)*w/wpx,(y1+border)*h/hpx)
-                    local=raster_words(crop,region,psm)
-                    try:
-                        mapped,local_used=locate(page,[(hint,b)],local)
-                        newrect,nblock,newregions=mapped[0]
-                        local_weight=sum(len(local[k][0]) for k in local_used)
-                        minimum=.90 if len(expected)<=5 else .63
-                        complete_short=(len(expected)>5 or (len(local_used)==len(expected)
-                            and all(r.x0>near.x0+.8 and r.x1<near.x1-.8 and
-                                    r.y0>near.y0+.8 and r.y1<near.y1-.8 for r in newregions)))
-                        if (newregions and complete_short
-                                and local_weight>=max(weight*.90,sum(map(len,expected))*minimum)
-                                and newrect.get_area()<max(1.8*original_area,1)):
-                            matches[i]=(found,newregions)
-                            solved=True;break
-                    except ValueError:
-                        pass
-                if solved:continue
+                newregions=_re_read_local(page,hint,b,expected,image,weight)
+                if newregions:
+                    # Only commit tokens once the phrase is actually solved,
+                    # and reserve global tokens covered by the local re-read.
+                    _mark_covered_tokens(used,detected,newregions,expected)
+                    matches[i]=(found,newregions)
+                    continue
         if found and image is not None and not b.get("keep"):
             for k,(value,r,group,conf) in enumerate(detected):
                 if k in used or value not in (":",";"):continue
                 if any(abs(r.y0-detected[j][1].y0)<max(5,detected[j][1].height*.6)
                        and 0<=r.x0-detected[j][1].x1<=max(8,detected[j][1].height*.7) for j in found):
-                    found.append(k);used.add(k)
-        if not found or weight<max(1,sum(map(len,expected))*.63):
+                    found.append(k)
+        if not found or weight<max(1,target_weight*.63):
             if b.get("keep"):
-                used.difference_update(found);matches[i]=[];continue
+                matches[i]=[];continue
             raise ValueError(f"slide_geometry_missing_b{i+1}")
+        used.update(found)
         matches[i]=found
     for i,(hint,b) in enumerate(rows):
         found=matches[i]
@@ -200,8 +315,6 @@ def locate(page, rows, detected, image=None):
 
 def _refine_overlapping_regions(page,rows,results,image,detected=()):
     """Re-read text in conflicting OCR rectangles; do not relax mask checks."""
-    hpx,wpx=image.shape[:2]
-    w,h=page.rect.width,page.rect.height
     def conflicts(regions,others):
         return sum((r&q).get_area()/max(1,min(r.get_area(),q.get_area()))
                    for r in regions for q in others
@@ -213,12 +326,7 @@ def _refine_overlapping_regions(page,rows,results,image,detected=()):
         expected=words(b["original"])
         if not expected:continue
         best=None
-        # Contrast extraction is used for OCR location only. Never modify
-        # the actual background or use the model's approximate box to erase.
         crops=[]
-        # A tall OCR box may have captured the colored title panel border.
-        # If an independently recognized word on the same line provides a
-        # shorter height, try that band first and require complete re-reading.
         exact=[r for token,r,_,conf in detected if token in expected and conf>=80
                and (r&hint).get_area()>=.6*r.get_area()]
         if len(exact)>=2:
@@ -229,19 +337,8 @@ def _refine_overlapping_regions(page,rows,results,image,detected=()):
         crops.extend(hint+pdf.Rect(-pad,-pad,pad,pad) for pad in (2,5,10))
         for crop_rect in crops:
             near=crop_rect&page.rect
-            x0,y0=int(near.x0*wpx/w),int(near.y0*hpx/h)
-            x1,y1=int(np.ceil(near.x1*wpx/w)),int(np.ceil(near.y1*hpx/h))
-            crop=image[y0:y1,x0:x1]
-            if min(crop.shape[:2])<5:continue
-            gray=np.array(Image.fromarray(crop).convert("L"))
-            if np.median(gray)<100:gray=255-gray
-            border=12
-            region=pdf.Rect((x0-border)*w/wpx,(y0-border)*h/hpx,(x1+border)*w/wpx,(y1+border)*h/hpx)
-            # Three fixed contrast views are useful on tinted diagram labels.
-            for cut in (100,150,75):
-                bitmap=Image.fromarray(np.uint8(np.where(gray<cut,0,255)))
-                bitmap=ImageOps.expand(bitmap,border=border,fill=255)
-                local=raster_words(np.array(bitmap),region,6)
+            for ocr_img,region,psm in _local_ocr_views(image,near,page.rect,contrast_only=True,psms=(6,)):
+                local=raster_words(ocr_img,region,psm)
                 try:
                     mapped,indices=locate(page,[(hint,b)],local)
                 except ValueError:continue
@@ -251,8 +348,6 @@ def _refine_overlapping_regions(page,rows,results,image,detected=()):
                 if not rs or any(q.x0<near.x0+.5 or q.y0<near.y0+.5 or q.x1>near.x1-.5 or q.y1>near.y1-.5 for q in rs):
                     continue
                 if nr.get_area()>1.2*rect.get_area() or conflicts(rs,others):continue
-                # Complete lexical evidence plus separation, not simply a
-                # shrunken box. Prefer a high-confidence unclipped reading.
                 quality=sum(local[k][3] for k in indices)/len(indices)
                 candidate=(quality,nr,rs)
                 if best is None or quality>best[0]:best=candidate
