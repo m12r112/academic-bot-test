@@ -4,3 +4,4 @@ google-genai
 PyMuPDF
 python-docx
 bleach[css]==6.4.0
+fonttools>=4.40,<5
