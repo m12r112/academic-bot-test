@@ -10,7 +10,7 @@ from collections import defaultdict
 
 import pymupdf as pdf
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 def words(value):
     return re.findall(r"[a-z0-9]+|[:;]",value.lower())
@@ -128,6 +128,8 @@ def locate(page, rows, detected, image=None):
                 # Try bounded alternate local views only for a weak/missing
                 # match. No network request and no guessed erase boxes.
                 attempts=((.025,.026,6),(.04,.04,11),(.04,.04,7))
+                if len(expected)<=5:
+                    attempts=((.005,.005,6),(.012,.018,6),(.005,.045,6),(.012,.045,6))+attempts
                 solved=False
                 for ax,ay,psm in attempts:
                     near=(hint+pdf.Rect(-ax*w,-ay*h,ax*w,ay*h))&page.rect
@@ -135,13 +137,23 @@ def locate(page, rows, detected, image=None):
                     x1,y1=int(np.ceil(near.x1*wpx/w)),int(np.ceil(near.y1*hpx/h))
                     crop=image[y0:y1,x0:x1]
                     if min(crop.shape[:2])<5:continue
-                    region=pdf.Rect(x0*w/wpx,y0*h/hpx,x1*w/wpx,y1*h/hpx)
+                    # Isolate small callouts from neighboring artwork. A white
+                    # margin is OCR input only, never written to the slide.
+                    border=12 if len(expected)<=5 else 0
+                    if border:
+                        crop=np.array(ImageOps.expand(Image.fromarray(crop),border=border,fill="white"))
+                    region=pdf.Rect((x0-border)*w/wpx,(y0-border)*h/hpx,(x1+border)*w/wpx,(y1+border)*h/hpx)
                     local=raster_words(crop,region,psm)
                     try:
                         mapped,local_used=locate(page,[(hint,b)],local)
                         newrect,nblock,newregions=mapped[0]
                         local_weight=sum(len(local[k][0]) for k in local_used)
-                        if (newregions and local_weight>=max(weight*.90,sum(map(len,expected))*.63)
+                        minimum=.90 if len(expected)<=5 else .63
+                        complete_short=(len(expected)>5 or (len(local_used)==len(expected)
+                            and all(r.x0>near.x0+.8 and r.x1<near.x1-.8 and
+                                    r.y0>near.y0+.8 and r.y1<near.y1-.8 for r in newregions)))
+                        if (newregions and complete_short
+                                and local_weight>=max(weight*.90,sum(map(len,expected))*minimum)
                                 and newrect.get_area()<max(1.8*original_area,1)):
                             matches[i]=(found,newregions)
                             solved=True;break
@@ -182,7 +194,71 @@ def locate(page, rows, detected, image=None):
         union=pdf.Rect(rects[0])
         for r in rects[1:]:union|=r
         results.append((union,b,rects))
+    if image is not None:
+        results=_refine_overlapping_regions(page,rows,results,image,detected)
     return results,used
+
+def _refine_overlapping_regions(page,rows,results,image,detected=()):
+    """Re-read text in conflicting OCR rectangles; do not relax mask checks."""
+    hpx,wpx=image.shape[:2]
+    w,h=page.rect.width,page.rect.height
+    def conflicts(regions,others):
+        return sum((r&q).get_area()/max(1,min(r.get_area(),q.get_area()))
+                   for r in regions for q in others
+                   if (r&q).get_area()>.2*min(r.get_area(),q.get_area()))
+    for i,(rect,b,regions) in enumerate(results):
+        others=[q for j,(_,_,rs) in enumerate(results) if j!=i for q in rs]
+        if not regions or not conflicts(regions,others) or b.get("keep"):continue
+        hint=rows[i][0]
+        expected=words(b["original"])
+        if not expected:continue
+        best=None
+        # Contrast extraction is used for OCR location only. Never modify
+        # the actual background or use the model's approximate box to erase.
+        crops=[]
+        # A tall OCR box may have captured the colored title panel border.
+        # If an independently recognized word on the same line provides a
+        # shorter height, try that band first and require complete re-reading.
+        exact=[r for token,r,_,conf in detected if token in expected and conf>=80
+               and (r&hint).get_area()>=.6*r.get_area()]
+        if len(exact)>=2:
+            shortest=min(exact,key=lambda r:r.height)
+            if all((r&pdf.Rect(r.x0,shortest.y0,r.x1,shortest.y1)).height>=.6*min(r.height,shortest.height)
+                   for r in exact):
+                crops.append(pdf.Rect(hint.x0-2,shortest.y0-5,hint.x1+2,shortest.y1+5))
+        crops.extend(hint+pdf.Rect(-pad,-pad,pad,pad) for pad in (2,5,10))
+        for crop_rect in crops:
+            near=crop_rect&page.rect
+            x0,y0=int(near.x0*wpx/w),int(near.y0*hpx/h)
+            x1,y1=int(np.ceil(near.x1*wpx/w)),int(np.ceil(near.y1*hpx/h))
+            crop=image[y0:y1,x0:x1]
+            if min(crop.shape[:2])<5:continue
+            gray=np.array(Image.fromarray(crop).convert("L"))
+            if np.median(gray)<100:gray=255-gray
+            border=12
+            region=pdf.Rect((x0-border)*w/wpx,(y0-border)*h/hpx,(x1+border)*w/wpx,(y1+border)*h/hpx)
+            # Three fixed contrast views are useful on tinted diagram labels.
+            for cut in (100,150,75):
+                bitmap=Image.fromarray(np.uint8(np.where(gray<cut,0,255)))
+                bitmap=ImageOps.expand(bitmap,border=border,fill=255)
+                local=raster_words(np.array(bitmap),region,6)
+                try:
+                    mapped,indices=locate(page,[(hint,b)],local)
+                except ValueError:continue
+                if len(indices)!=len(expected) or any(not any(_similar(word,local[k][0])>=.90 for k in indices) for word in expected):
+                    continue
+                nr,_,rs=mapped[0]
+                if not rs or any(q.x0<near.x0+.5 or q.y0<near.y0+.5 or q.x1>near.x1-.5 or q.y1>near.y1-.5 for q in rs):
+                    continue
+                if nr.get_area()>1.2*rect.get_area() or conflicts(rs,others):continue
+                # Complete lexical evidence plus separation, not simply a
+                # shrunken box. Prefer a high-confidence unclipped reading.
+                quality=sum(local[k][3] for k in indices)/len(indices)
+                candidate=(quality,nr,rs)
+                if best is None or quality>best[0]:best=candidate
+            if best is not None:break
+        if best is not None:results[i]=(best[1],b,best[2])
+    return results
 
 def verify_clean(image,page,detections,regions,used,kept):
     """Reject visible surviving source English, even when PDF text is Arabic."""
