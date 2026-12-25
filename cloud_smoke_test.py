@@ -332,3 +332,66 @@ with pdf.open() as doc:
     assert strokes[0]["width"]>strokes[2]["width"]>=2.6
     assert strokes[2]["color"][0]>.7 and strokes[2]["color"][1]<.1
     assert len(strokes[3]["items"])==2  # two sides of the arrowhead
+
+
+# Mixed scanned/text slides: review must be visibly reconstructed, and the
+# translation must use THAT PDF for both text indexing and visual geometry.
+from ocr_rebuild import build_page, prompt as rebuild_prompt
+from documents import is_reconstructed_page
+from pdf_preservation import render_preserved_translation, _check_sections, _document_layout
+from html_translation import source_figures, _parts
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    with pdf.open() as illustration:
+        p=illustration.new_page(width=960,height=540)
+        p.insert_text((48,55),"Tissue slide",fontsize=22,color=(.1,.2,.7))
+        p.draw_rect(pdf.Rect(570,185,860,330),fill=(.8,.9,.9),color=(0,0,0))
+        p.insert_text((650,245),"Cell",fontsize=17)
+        p.insert_text((55,140),"Left panel",fontsize=18)
+        p.insert_text((610,140),"Right panel",fontsize=18)
+        raster=p.get_pixmap()
+    with pdf.open() as original:
+        original.new_page(width=960,height=540).insert_text((60,95),"Ordinary digital page",fontsize=22)
+        p=original.new_page(width=960,height=540)
+        p.insert_image(p.rect,pixmap=raster)
+        original.save(d/"original.pdf")
+    job={"id":"mixed","mode":"translate","pages":(2,[1]),"dir":d,"file":d/"original.pdf"}
+    payload={"page":2,"visuals":[[590,340,900,620]],"decorations":[],
+             "lines":[{"text":"Tissue slide","html":"<b>Tissue slide</b>","box":[45,55,410,130],"font_size":40,"color":"#1933b3","inside_visual":False},
+                      {"text":"Left panel","html":"Left panel","box":[50,215,310,285],"font_size":33,"color":"#000000","inside_visual":False},
+                      {"text":"Right panel","html":"Right panel","box":[630,215,900,285],"font_size":33,"color":"#000000","inside_visual":False},
+                      {"text":"Cell","html":"Cell","box":[660,405,760,480],"font_size":28,"color":"#000000","inside_visual":True}]}
+    calls=[]
+    def fake_ocr(j,original,missing):
+        calls.append(tuple(missing))
+        return {1:payload}
+    ns={"pdf":pdf,"json":json,"fetch_ocr_pages":fake_ocr}
+    exec(compile(ast.Module(body=[funcs["perform_ocr"]],type_ignores=[]),"mixed-smoke","exec"),ns)
+    assert list(ns["perform_ocr"](job,[1]))==[2] and calls==[(1,)]
+    with pdf.open(d/"prepared.pdf") as clean:
+        assert is_reconstructed_page(clean[1]) and not is_reconstructed_page(clean[0])
+        assert clean[0].get_text()=="Ordinary digital page\n"
+        assert "Tissue slide" in clean[1].get_text()
+        assert "Cell" not in clean[1].get_text()
+        assert all(t["opacity"]>0 for t in clean[1].get_texttrace())
+        assert len(clean[1].get_image_info())==1 and len(source_figures(clean)[2])==1
+        _,_,blocks=_document_layout(clean[1])
+        assert any(t=="Left panel" for _,_,t in blocks) and any(t=="Right panel" for _,_,t in blocks),blocks
+        # Confirm actual crop and native text survive; independent panels
+        # cannot be joined merely because they share a baseline.
+        ar={str(k):"نص عربي واضح للترجمة العلمية" for k,(_,_,t) in enumerate(blocks,1) if not _immutable(t)}
+        raw=document_reply_html(json.dumps({"pages":{
+            "1":{"text":{"1":"صفحة رقمية عادية"},"figures":{}},
+            "2":{"text":ar,"figures":{"1":[]}}}},ensure_ascii=False),clean)
+        assert _check_sections(_parts(raw,2)[0],clean)==()
+    render_preserved_translation(raw,d/"prepared.pdf",d/"translated.pdf",2,original_path=d/"prepared.pdf",strict_pairs=True)
+    with pdf.open(d/"translated.pdf") as result:
+        assert sum(len(p.get_image_info()) for p in result)>=1
+        assert any("نص" in p.get_text() or any(ord(c)>=0x600 for c in p.get_text()) for p in result)
+    assert "Never merge separate columns" in rebuild_prompt(1,[2],mixed=True)
+    assert "Never merge separate columns" not in rebuild_prompt(1,[2])
+    # Retry one scanned page without discarding native pages or changing order.
+    assert list(ns["perform_ocr"](job,[1]))==[2] and calls==[(1,),(1,)]
+    with pdf.open(d/"prepared.pdf") as clean:
+        assert len(clean)==2 and clean[0].get_text()=="Ordinary digital page\n"
+print("MIXED_OCR_REGRESSION_PASS")
