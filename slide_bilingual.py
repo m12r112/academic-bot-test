@@ -149,7 +149,12 @@ untranslatable literal names in place: use keep=true and arabic equal original f
 those elements, not for ordinary English text. A truly textless slide has blocks=[].
 For a plain text slide, all body paragraphs and bullet lists share the right
 text margin; centered titles remain centered. Do not mirror text positions
-on illustrated slides. For mixed inline styles, include runs: an ordered array
+on illustrated slides. If a fixed bullet or checkmark is at the left of a
+text field, use align='left' so the Arabic stays near that marker. Preserve
+the original enumeration once: translate (a), (b), (c) to (أ), (ب), (ج);
+do not add an extra period, comma, bullet or repeated marker.
+Translate all parenthetical words, not only the main sentence. Use النظام
+البيني for Interstitial system in bone histology. For mixed inline styles, include runs: an ordered array
 of {{"original":"matching exact English fragment","arabic":"its Arabic fragment",
 "color":"#FF0000","bold":true,"italic":false,"serif":false}}. Include every
 part of the sentence, in Arabic reading order, with the original emphasis colors,
@@ -454,6 +459,86 @@ def erase_text(image, rect, page_rect, color, glyph_only=False):
     _inpaint(roi,mask,bg,False)
     return int(mask.sum())
 
+def _flat_card_cover(image,rect,page_rect,color,neighbors=()):
+    """Conservative last local resort; never paint a textured or crossed box."""
+    fg=_rgb(color)
+    for pad in (3.0,4.5,6.0,2.0):
+        q=(rect+pdf.Rect(-pad,-pad,pad,pad))&page_rect
+        if any((q&r).get_area()>0 for r in neighbors):continue
+        x0,y0,x1,y1=_pixels(q,image.shape,page_rect)
+        if min(x1-x0,y1-y0)<10:continue
+        roi=image[y0:y1,x0:x1]
+        src=roi.astype(np.float32)
+        rim=np.ones(src.shape[:2],dtype=bool);rim[2:-2,2:-2]=False
+        edge=src[rim]
+        bg=np.median(edge,axis=0)
+        # Every side of the rectangle must be the same clean card, not
+        # a border, arrow, texture or another text region.
+        if np.percentile(np.linalg.norm(edge-bg,axis=1),98)>22:continue
+        if np.max(np.linalg.norm(edge-bg,axis=1))>48:continue
+        direction=fg-bg;denom=float(np.dot(direction,direction))
+        if denom<55**2:continue
+        amount=np.clip(((src-bg)*direction).sum(axis=2)/denom,0,1)
+        residual=np.linalg.norm(src-(bg+amount[:,:,None]*direction),axis=2)
+        if np.percentile(residual,99)>28 or residual.max()>64:continue
+        ink=amount>.25
+        if ink[rim].any() or not .008<=ink.mean()<=.66:continue
+        # Text should consist of relatively narrow strokes, not a long
+        # graphic line running through a card or a filled illustration.
+        if (ink.sum(axis=1)>.88*ink.shape[1]).any() or (ink.sum(axis=0)>.88*ink.shape[0]).any():continue
+        # Do not flatten a gradient: fit a local planar field from the
+        # verified rim and reject a poorly supported extrapolation.
+        yy,xx=np.indices(src.shape[:2])
+        basis=np.stack((np.ones_like(xx),xx/max(1,src.shape[1]-1),yy/max(1,src.shape[0]-1)),axis=2)
+        coeff=np.linalg.lstsq(basis[rim],edge,rcond=None)[0]
+        fitted=basis@coeff
+        if np.percentile(np.linalg.norm(fitted[rim]-edge,axis=1),95)>16:continue
+        if np.max(np.linalg.norm(fitted-bg,axis=2))>30:continue
+        roi[:]=np.rint(fitted).clip(0,255).astype(np.uint8)
+        return
+    raise ValueError("slide_mask_uncertain")
+
+
+def _erase_measured_region(image,page,region,neighbors,colors,block):
+    """Retry each region from unmodified pixels, then use a safe flat card."""
+    # Avoid partially erasing a multicolor region before failure.
+    snapshot=image.copy()
+    for pads in ((2.6,1.3,0),(1.3,0)):
+        image[:]=snapshot
+        try:
+            q=_safe_erase_rect(page,region,neighbors,pads=pads)
+            if len(colors)==1:
+                color=_background_color(image,q,page.rect,colors[0])
+                erase_text(image,q,page.rect,color,glyph_only=True)
+                # Detect remaining high-contrast ink on a provably flat card.
+                # The alternate is generated on the unmodified source only.
+                alternate=snapshot.copy()
+                try:_flat_card_cover(alternate,region,page.rect,color,neighbors)
+                except ValueError:pass
+                else:
+                    changed=np.any(alternate!=snapshot,axis=2)
+                    rem=np.linalg.norm(image[changed].astype(np.float32)-alternate[changed],axis=1)
+                    if (rem>55).sum()>=6:image[changed]=alternate[changed]
+                if not block.get("runs"):block["color"]=color
+            else:
+                x0,y0,x1,y1=_pixels(q,image.shape,page.rect)
+                for color in colors:
+                    if (np.linalg.norm(image[y0:y1,x0:x1].astype(np.float32)-_rgb(color),axis=2)<55).sum()<5:continue
+                    erase_text(image,q,page.rect,color,glyph_only=True)
+            return
+        except ValueError as error:
+            image[:]=snapshot
+            if str(error)!="slide_mask_uncertain":raise
+    # A flat cover must never erase differently colored ink or decoration.
+    if len(colors)==1:
+        q=_safe_erase_rect(page,region,neighbors)
+        color=_background_color(image,q,page.rect,colors[0])
+        _flat_card_cover(image,region,page.rect,color,neighbors)
+        if not block.get("runs"):block["color"]=color
+        return
+    raise ValueError("slide_mask_uncertain")
+
+
 def _compact(text):
     return "".join(c for c in normalize("NFKC",text) if c.isalnum())
 
@@ -598,11 +683,11 @@ def _native_style(page,regions,b):
         b.pop("runs",None)
     return b
 
-def _safe_erase_rect(page,rect,other_regions):
+def _safe_erase_rect(page,rect,other_regions,pads=(2.6,1.3,0)):
     # A padded mask may collide with a neighboring label even though their
     # independently measured glyph boxes do not. Reduce only the padding.
     # A real overlap is still rejected.
-    for pad in (2.6,1.3,0):
+    for pad in pads:
         q=(rect+pdf.Rect(-pad,-pad,pad,pad))&page.rect
         if not any((q&r).get_area()>.2*r.get_area() for r in other_regions):
             return q
@@ -658,10 +743,10 @@ def _local_target(page,rect,b,plain):
             b["align"]="center"
         else:
             b["align"]="right"
-            margin=min(24,max(8,min((r[1].x0 for r in native_words(page)),default=rect.x0)))
+            margin=min(30,max(20,min((r[1].x0 for r in native_words(page)),default=rect.x0)))
             target.x0=margin;target.x1=page.rect.width-margin
     else:
-        b["align"]="center" if b.get("align")=="center" else "right"
+        b["align"]=b.get("align") if b.get("align") in ("center","left") else "right"
         target.y0=rect.y0
         target.y1+=min(7,rect.height*.25)
     return target&page.rect
@@ -770,8 +855,9 @@ def _render_arabic(page,out,payload):
     else:
         for rect,b,regions in located:
             if b.get("keep",False):continue
-            for q in regions:
-                try:q=_safe_erase_rect(page,q,[r for _,other,rs in located if other is not b for r in rs])
+            for region in regions:
+                neighbors=[r for _,other,rs in located if other is not b for r in rs]
+                try:q=_safe_erase_rect(page,region,neighbors)
                 except ValueError as error:
                     raise ValueError(f"slide_box_overlap_b{b['_slide_block_index']}") from error
                 if b.get("color") is None:
@@ -789,18 +875,11 @@ def _render_arabic(page,out,payload):
                             run["color"]=_background_color(image,sample,page.rect,None)
                         else:raise ValueError("slide_color")
                 colors=list(dict.fromkeys([b["color"]]+[r["color"] for r in b.get("runs",[]) if isinstance(r,dict) and isinstance(r.get("color"),str)]))
-                if len(colors)==1:
-                    color=_background_color(image,q,page.rect,colors[0])
-                    if not b.get("runs"):b["color"]=color
-                    erase_text(image,q,page.rect,color,glyph_only=True)
-                else:
-                    # For a multicolored sentence, remove each actual source
-                    # ink separately, leaving other colors alone.
-                    x0,y0,x1,y1=_pixels(q,image.shape,page.rect)
-                    for color in colors:
-                        roi=image[y0:y1,x0:x1].astype(np.float32)
-                        if (np.linalg.norm(roi-_rgb(color),axis=2)<55).sum()<5:continue
-                        erase_text(image,q,page.rect,color,glyph_only=True)
+                try:_erase_measured_region(image,page,region,neighbors,colors,b)
+                except ValueError as error:
+                    if str(error)=="slide_mask_uncertain":
+                        raise ValueError(f"slide_mask_uncertain_b{b['_slide_block_index']}") from error
+                    raise
         verify_clean(image,page,detected,located,used,[r for r,b,_ in located if b.get("keep",False)])
     for rect,b,regions in located:
         b=dict(b)
@@ -814,6 +893,8 @@ def _render_arabic(page,out,payload):
                 b["arabic"]="- "+b["arabic"]
                 if b.get("runs"):
                     b["runs"]=[{"original":"-","arabic":"- ","color":b["color"]}]+b["runs"]
+        b["_slide_short_center_label"]=(not native_only and b.get("align")=="center" and
+            len(regions)==1 and len(words(b["original"]))<=4 and rect.height<page.rect.height*.075)
         adjusted.append((rect,b,_local_target(page,rect,b,plain)))
     rows=[(r,b) for r,b,t in adjusted]
     dest=out.new_page(width=page.rect.width,height=page.rect.height)
@@ -852,12 +933,19 @@ def _render_arabic(page,out,payload):
         attempts.append((separated,min(scale_low,smaller),size))
         attempts.append((expanded,min(scale_low,smaller),size))
         attempts.append((separated,min(scale_low,smaller),max(9,size*.86)))
-        for attempt_target,attempt_scale,attempt_size in attempts:
+        if b.get("_slide_short_center_label"):
+            attempts.append((expanded,min(scale_low,smaller),max(9,size*.72)))
+        tries=[(*attempt,False) for attempt in attempts]
+        if b.get("_slide_short_center_label"):
+            tries=[(*attempt,True) for attempt in attempts]+tries
+        for attempt_target,attempt_scale,attempt_size,single_line in tries:
             for candidate in (b,{**b,"serif":False}) if b.get("serif") else (b,):
                 with pdf.open() as probe:
                     trial=probe.new_page(width=attempt_target.width,height=attempt_target.height)
                     spare,_=trial.insert_htmlbox(trial.rect,_text_story(candidate,attempt_size,archive),scale_low=attempt_scale)
                     if spare<0:
+                        continue
+                    if single_line and sum(len(x.get("lines",[])) for x in trial.get_text("dict")["blocks"])>1:
                         continue
                     expected=Counter(_compact(b["arabic"]))
                     actual=Counter(_compact(trial.get_text()))
