@@ -18,11 +18,12 @@ Physical PDF pages in order correspond to source page numbers {ids}; exactly {co
 
 _TAGS={"b","strong","i","em","u","sub","sup","br","p","div","span"}
 class _Fragment(HTMLParser):
-    def __init__(self):
+    def __init__(self, *, mixed=False):
         super().__init__(convert_charrefs=True)
+        self.mixed=mixed
         self.parts=[]; self.plain=[]; self.stack=[]
     def handle_starttag(self, tag, attrs):
-        if tag not in _TAGS or attrs:
+        if tag not in _TAGS or (attrs and not self.mixed):
             raise ValueError("OCR HTML contains an unsupported element")
         self.parts.append("<"+tag+">")
         if tag!="br": self.stack.append(tag)
@@ -67,9 +68,11 @@ def build_page(source, review, clean, payload, *, mixed=False):
     for item in decorations:
         out.draw_rect(placed(old,item["box"]),color=None,fill=_color(item["fill"]),overlay=True)
     crops=[]
-    for v in visuals:
+    for v in (sorted(visuals,key=lambda v:visual_box(v).get_area(),reverse=True) if mixed else visuals):
         visual_box(v)
         r=placed(old,v)
+        if mixed and any(c.contains(r) for c in crops):
+            continue
         if mixed and any((r&c).get_area()>.10*min(r.get_area(),c.get_area()) for c in crops):
             raise ValueError("OCR visual crops overlap")
         crops.append(r)
@@ -87,30 +90,57 @@ def build_page(source, review, clean, payload, *, mixed=False):
         text=item["text"].strip()
         if not text: raise ValueError("empty OCR block")
         r=placed(old,item["box"])
-        frag=_Fragment(); frag.feed(item["html"]); frag.close()
+        inside=item.get("inside_visual",False)
+        if inside and not any((c+pdf.Rect(-2,-2,2,2) if mixed else c).contains(r) for c in crops):
+            # A label outside all graphics is ordinary visible text; a partially
+            # overlapping one is ambiguous and requires a corrected response.
+            if mixed and not any((c&r).get_area()>.02*r.get_area() for c in crops):
+                inside=False
+            else:
+                raise ValueError("OCR label not inside a preserved figure")
+        if mixed and inside:
+            if len(text)>120:
+                raise ValueError("OCR visual contains ordinary prose")
+            continue
+        frag=_Fragment(mixed=mixed); frag.feed(item["html"]); frag.close()
         if frag.stack or _compact(text)!=_compact("".join(frag.plain)):
             raise ValueError("OCR HTML and text disagree")
         size=float(item["font_size"])*old.rect.height/1000
         if not 4<=size<=old.rect.height*.2: raise ValueError("invalid OCR font size")
         color=item.get("color","#000000"); _color(color)
         css=f"* {{font-size:{size:.3f}pt; margin:0; padding:0; color:{color};}}"
-        inside=item.get("inside_visual",False)
-        if inside and not any(c.contains(r) for c in crops):
-            raise ValueError("OCR label not inside a preserved figure")
-        if mixed and inside:
-            if len(text)>120:
-                raise ValueError("OCR visual contains ordinary prose")
-            # The figure already contains the English label. Do not expose a
-            # second hidden copy to the paragraph/figure translation index.
-            continue
-        if mixed and (any((r&c).get_area()>.12*r.get_area() for c in crops)
-                      or any((r&v).get_area()>.20*min(r.get_area(),v.get_area()) for v,_ in visible)):
-            raise ValueError("OCR visible text overlaps another block or figure")
-        left,scale=out.insert_htmlbox(r,"".join(frag.parts),css=css,scale_low=.7,opacity=0 if inside else 1)
-        if left<0: raise ValueError("OCR content clipped")
-        if not inside: visible.append((r,text))
+        fragment="".join(frag.parts)
+        if mixed:
+            # Test actual rendered glyphs in an isolated copy of the box.
+            # Gemini can give roomy cells whose empty margins overlap even
+            # when the text itself fits perfectly. Never reject those margins.
+            min_scale=max(.35,min(1,5.5/size))
+            with pdf.open() as probe:
+                trial=probe.new_page(width=r.width,height=r.height)
+                spare,_=trial.insert_htmlbox(trial.rect,fragment,css=css,scale_low=min_scale)
+                if spare<0:
+                    raise ValueError("OCR content clipped")
+                if _compact(text) not in _compact(trial.get_text()):
+                    raise ValueError("OCR reconstructed text missing")
+                glyphs=[pdf.Rect(span["bbox"])+pdf.Rect(r.x0,r.y0,r.x0,r.y0)
+                        for block in trial.get_text("dict")["blocks"] for line in block.get("lines",[])
+                        for span in line["spans"] if span["text"].strip()]
+            if not glyphs:
+                raise ValueError("OCR reconstructed text missing")
+            if any((g&c).get_area()>.12*g.get_area() for g in glyphs for c in crops) or any(
+                    (g&v).get_area()>.20*min(g.get_area(),v.get_area())
+                    for g in glyphs for v,_ in visible if not v.is_empty):
+                raise ValueError("OCR visible text overlaps another block or figure")
+            left,_=out.insert_htmlbox(r,fragment,css=css,scale_low=min_scale)
+            if left<0:
+                raise ValueError("OCR content clipped")
+            visible.extend((g,text) for g in glyphs)
+        else:
+            left,scale=out.insert_htmlbox(r,fragment,css=css,scale_low=.7,opacity=0 if inside else 1)
+            if left<0: raise ValueError("OCR content clipped")
+            if not inside: visible.append((r,text))
     # Validate each actual visible block, including subscripts/superscripts (whitespace may differ).
-    for r,text in visible:
+    for r,text in (() if mixed else visible):
         padded=r+(-1,-1,1,1)
         actual=_compact(out.get_text(clip=padded))
         if _compact(text) not in actual:
@@ -119,3 +149,34 @@ def build_page(source, review, clean, payload, *, mixed=False):
     return len(lines)
 
 
+
+
+_OCR_CODES={
+    "OCR batch page mapping incomplete":"OCR_PAGE_MAP",
+    "invalid normalized box":"OCR_BOX",
+    "a visual must not be a whole page":"OCR_FULL_PAGE_CROP",
+    "OCR visual crops overlap":"OCR_CROP_OVERLAP",
+    "OCR visible text overlaps another block or figure":"OCR_TEXT_OVERLAP",
+    "OCR label not inside a preserved figure":"OCR_LABEL_POSITION",
+    "OCR visual contains ordinary prose":"OCR_PROSE_IN_CROP",
+    "OCR content clipped":"OCR_TEXT_FIT",
+    "OCR reconstructed text missing":"OCR_TEXT_MISSING",
+    "OCR HTML and text disagree":"OCR_TEXT_HTML_MISMATCH",
+    "OCR HTML contains an unsupported element":"OCR_HTML",
+    "OCR HTML is unbalanced":"OCR_HTML",
+    "OCR HTML invalid self closing tag":"OCR_HTML",
+    "empty reconstruction":"OCR_EMPTY",
+    "empty OCR block":"OCR_EMPTY_BLOCK",
+    "invalid OCR color":"OCR_COLOR",
+    "invalid OCR font size":"OCR_FONT_SIZE",
+    "invalid OCR decorations":"OCR_DECORATION",
+    "no visible OCR text":"OCR_EMPTY"
+}
+
+def check_code(error):
+    return _OCR_CODES.get(str(error),"OCR_INVALID_DATA")
+
+class MixedOCRCheck(ValueError):
+    def __init__(self, failures):
+        self.failures={int(i):code for i,code in failures.items()}
+        super().__init__("OCR_RECONSTRUCTION_CHECK")
