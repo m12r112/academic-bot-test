@@ -320,3 +320,15 @@ with pdf.open() as source,pdf.open() as artwork,pdf.open() as output:
     assert _render_figure_only(output,source,source[1],source[1],
              re.search(r'<section[^>]*>(.*?)</section>',raw,re.S)[1],pdf.Archive(),source_figures(source)[2])
     assert len(output)==1 and "Repeated source header" in output[0].get_text()
+
+# Label callouts need a real arrowhead and visible contrast after scaling.
+from html_translation import _draw_label_arrow
+with pdf.open() as doc:
+    page=doc.new_page(width=700,height=550)
+    page.draw_rect(pdf.Rect(100,60,640,520),fill=(.16,.35,.37),color=None)
+    _draw_label_arrow(page,pdf.Point(85,165),pdf.Point(320,165))
+    strokes=page.get_drawings()[-4:]
+    assert len(strokes)==4 and strokes[0]["color"]==(1.,1.,1.)
+    assert strokes[0]["width"]>strokes[2]["width"]>=2.6
+    assert strokes[2]["color"][0]>.7 and strokes[2]["color"][1]<.1
+    assert len(strokes[3]["items"])==2  # two sides of the arrowhead
