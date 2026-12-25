@@ -983,7 +983,20 @@ with tempfile.TemporaryDirectory() as d:
     with pdf.open(stream=base64.b64decode(call["input"][0]["data"]),filetype="pdf") as subset:
         assert len(subset)==2 and "Unique slide 2" in subset[0].get_text() and "Unique slide 4" in subset[1].get_text()
     assert "physical attachment order" in call["input"][1]["text"]
+    saved=list(d.glob("slide-copy-repair-raw-*.json"))
+    assert len(saved)==1 and json.loads(saved[0].read_text())["scope"]==[2,4]
+    assert json.loads(json.loads(saved[0].read_text())["raw"])["pages"][0]["page"]==1
+    charged=[]
+    ns["record_usage"]=lambda *a,**kw:charged.append(a)
+    MockSlideClient.create=lambda self,**kw:SimpleNamespace(status="completed",output_text="malformed repair",usage={})
+    try:ns["model_request"](j,all_bytes,"translate",4,repair_pages=(2,4))
+    except ValueError as error:assert str(error)=="slide_page_map"
+    else:raise AssertionError("malformed repair was accepted")
+    assert len(charged)==1
+    preserved=[json.loads(path.read_text()) for path in d.glob("slide-copy-repair-raw-*.json")]
+    assert len(preserved)==2 and {"scope":[2,4],"raw":"malformed repair"} in preserved
 print("SLIDE_DIRECT_PROVIDER_PASS")
+print("SLIDE_MALFORMED_REPAIR_RAW_PRESERVED_PASS")
 
 # Confirm the mixed scanned deck receives direct PDF and does not incur a
 # separate OCR quote. Portrait documents still receive the old convert action.
@@ -1087,3 +1100,72 @@ with p.open() as d:
   assert g._re_read_local(page,h,{'original':'FIBRES'},['fibres'],pixels,0) is None
  finally:g.raster_words=original
  print('STRICT_SHORT_LOCAL_PASS')
+
+# Regression from owner review: an overwide paragraph hint overlaps a separate
+# shifted label. Release only unconsumed reservations of a fully matched owner.
+with pdf.open() as demo:
+    page=demo.new_page(width=960,height=540)
+    rows=[(pdf.Rect(500,215,900,300),{"original":"Irregular marrow spaces"}),
+          (pdf.Rect(525,300,650,327),{"original":"Marrow spaces"})]
+    det=[("irregular",pdf.Rect(605,231,679,250),(1,1),95),
+         ("marrow",pdf.Rect(688,231,744,250),(1,1),95),
+         ("spaces",pdf.Rect(752,231,819,250),(1,1),95),
+         ("marrow",pdf.Rect(540,272,585,287),(2,1),96),
+         ("spaces",pdf.Rect(595,272,644,287),(2,1),96)]
+    located,used=geo.locate(page,rows,det)
+    assert len(used)==5 and located[0][0].y1==250 and located[1][0].y0==272
+    assert (located[0][0]&located[1][0]).is_empty
+print("SLIDE_OVERWIDE_HINT_OWNER_RELEASE_PASS")
+
+# Native source IDs may appear out of order; the diagnostic suffix must refer
+# to the physical reply-block index, not the native source ID.
+from slide_bilingual import SlideCopyCheck
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    with pdf.open() as src:
+        p=src.new_page(width=960,height=540)
+        p.insert_text((50,100),"First ",fontsize=30)
+        p.insert_text((120,100),"red text",fontsize=30,color=(1,0,0),fontname="hebo")
+        p.insert_text((50,200),"Second statement",fontsize=30)
+        assert len(native_plan(p))==2 and len(native_plan(p)[0]["fragments"])==2
+        src.save(d/"native.pdf")
+    rows=[{"source_id":2,"original":"Second statement","arabic":"العبارة الثانية","box":[0,0,1,1],"color":"#000000","font_size":30},
+          {"source_id":1,"original":"First red text","arabic":"النص الأول","box":[0,0,1,1],"color":"#000000","font_size":30,"runs":[]}]
+    try:render_slide_pairs(d/"native.pdf",d/"out.pdf",{1:{"page":1,"blocks":rows}})
+    except SlideCopyCheck as error:
+        assert error.slide_failures=={1:"slide_style_missing_b2"}
+        assert error.slide_diagnostics=={1:"First red text"}
+    else:raise AssertionError("missing mixed style accepted")
+print("SLIDE_SOURCE_ID_DIAGNOSTIC_PASS")
+
+# Geometry metadata is derived from the parsed reply, only the affected
+# element and matching boxes, and never shown to a non-owner.
+import slide_bilingual as sb
+rows=[{"original":"Irregular marrow spaces","box":[10,20,50,60]},
+      {"original":"Marrow spaces","box":[100,200,300,400]},
+      {"original":"marrow spaces contain marrow spaces","box":[400,500,600,700]},
+      {"original":"unrelated","box":[1,1,2,2]}]
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    with pdf.open() as src:
+        src.new_page(width=960,height=540)
+        src.save(d/"mock.pdf")
+    old=sb._render_arabic
+    try:
+        def fail_geometry(*args):raise ValueError("slide_geometry_missing_b2")
+        sb._render_arabic=fail_geometry
+        try:sb.render_slide_pairs(d/"mock.pdf",d/"out.pdf",{1:{"blocks":rows}})
+        except SlideCopyCheck as error:
+            assert error.slide_diagnostics=={1:"Marrow spaces"}
+            meta=error.slide_geometry_details[1]
+            assert meta["box"]==[100,200,300,400] and meta["occurrences"]==4 and meta["exact_blocks"]==1
+            assert [v["b"] for v in meta["matching_boxes"]]==[1,2,3]
+            ns={"owner":lambda:123,"json":json}
+            exec(compile(ast.Module(body=[funcs["slide_owner_diagnostic"]],type_ignores=[]),"private-diagnostic","exec"),ns)
+            assert ns["slide_owner_diagnostic"](error,456)=="" and ns["slide_owner_diagnostic"](error,None)==""
+            report=ns["slide_owner_diagnostic"](error,123)
+            assert "Marrow spaces" in report and "[100,200,300,400]" in report and '"occurrences":4' in report
+            assert "unrelated" not in report and not (d/"out.pdf").exists()
+        else:raise AssertionError("geometry failure accepted")
+    finally:sb._render_arabic=old
+print("SLIDE_PRIVATE_GEOMETRY_DIAGNOSTIC_PASS")
