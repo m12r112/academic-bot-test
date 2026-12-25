@@ -5,6 +5,7 @@ The original PDF page is copied unchanged. Only original-text pixels are removed
 from the Arabic copy; replacement text is actual selectable PDF text.
 """
 import json
+import math
 import re
 from collections import Counter
 from html import escape
@@ -50,14 +51,18 @@ arrow, bullet icon or background. Return only one JSON object:
 {{"pages":[{{"page":1,"blocks":[{{"original":"original English phrase","arabic":"ترجمة عربية",
 "box":[100,200,400,250],"target":[100,200,450,260],"color":"#000000","font_size":22,
 "bold":false,"italic":false,"serif":false,"align":"right","keep":false}}]}}]}}
-Each box is normalized 0--1000 integers relative to its own page, top-left origin.
+Each box is [left, top, right, bottom], NOT [x, y, width, height]. Use normalized
+0--1000 integers relative to its own page, top-left origin. Before responding ensure
+0 <= left < right <= 1000 and 0 <= top < bottom <= 1000 for every box.
 For EVERY translatable text element, use one tightly fitted erase box covering all
 original glyphs including antialias margins, but excluding photos, arrows, border
 lines, bullets and decorative graphics. Never use a whole panel or page as an erase
 box. Separate neighboring columns, individual table cells, list items, labels, and
 different text colors. Preserve paragraph meaning and exact numbers.
 The optional target is a safe text area within the same original panel/cell, centered
-around or overlapping the erase box; use a little adjacent space only when free.
+around or overlapping the erase box (at least 20% of the erase area); use a little
+adjacent space only when free. If unsure, omit target entirely; do not guess a
+separate location. Omit target for keep=true.
 Choose target bounds roomy enough for Arabic without covering graphics or other text.
 Do not merge two different columns. Use original actual color (#RRGGBB) and font_size
 in thousandths of page HEIGHT, not points. Specify source bold/italic/serif; use
@@ -106,13 +111,28 @@ def parse_slide_reply(raw, count):
     return {p:r for p,r in result.items() if p not in duplicate}
 
 def _rect(page, box):
-    if not isinstance(box,list) or len(box)!=4 or any(type(v) is not int or not 0<=v<=1000 for v in box):
-        raise ValueError("slide_box")
-    x0,y0,x1,y1=box
+    if (not isinstance(box,list) or len(box)!=4 or
+            any(type(v) not in (int,float) or not -2<=v<=1002 or not math.isfinite(v) for v in box)):
+        raise ValueError("slide_source_box")
+    # Accept numeric rounding and at most 0.2% overshoot at the page edge.
+    # Never reorder corners or guess a different coordinate system.
+    x0,y0,x1,y1=[max(0,min(1000,v)) for v in box]
     if x1<=x0 or y1<=y0:
-        raise ValueError("slide_box")
+        raise ValueError("slide_source_box")
     return pdf.Rect(x0*page.rect.width/1000,y0*page.rect.height/1000,
                     x1*page.rect.width/1000,y1*page.rect.height/1000)
+
+def _target_rect(page, block, source):
+    # Target is optional. A malformed or displaced suggestion does not make
+    # the valid erase box unsafe. Fit locally in the original text box instead;
+    # rendering still fails if the Arabic cannot fit or collides.
+    try:
+        target=_rect(page,block.get("target",block["box"]))
+    except ValueError:
+        return source
+    if (source&target).get_area()<.2*source.get_area() or target.get_area()>.72*page.rect.get_area():
+        return source
+    return target
 
 def _rgb(color):
     if not isinstance(color,str) or not re.fullmatch(r"#[0-9a-fA-F]{6}",color):
@@ -260,15 +280,12 @@ def _layout_blocks(page,payload):
             raise ValueError("slide_text_missing")
         r=_rect(page,b.get("box"))
         if r.get_area()>.72*page.rect.get_area():
-            raise ValueError("slide_box")
+            raise ValueError("slide_source_box_large")
         keep=b.get("keep",False)
         if type(keep) is not bool or (keep and b["arabic"].strip()!=b["original"].strip()):
             raise ValueError("slide_text_missing")
         if not keep and not AR.search(b["arabic"]):
             raise ValueError("slide_text_missing")
-        t=_rect(page,b.get("target",b["box"]))
-        if not keep and (r&t).get_area()<.2*r.get_area():
-            raise ValueError("slide_box")
         if not keep:
             _rgb(b.get("color"))
             size=b.get("font_size")
@@ -314,7 +331,7 @@ def _render_arabic(page,out,payload):
     for rect,b in rows:
         if b.get("keep",False):
             continue
-        target=_rect(page,b.get("target",b["box"]))
+        target=_target_rect(page,b,rect)
         size=max(7,min(96,float(b["font_size"])*page.rect.height/1000))
         scale_low=min(1,max(.66,7/size))
         # Test actual visible glyphs and avoid accidental collisions, then
