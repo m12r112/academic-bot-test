@@ -334,7 +334,9 @@ Use figure-relative 0-1000 integer coordinates [x0,y0,x1,y1]. Include the Arabic
 label text even if no safe box exists. Place each label's target on whichever of
 the four sides around the original label (above, below, right, or left) has clean
 empty space without covering lines, symbols, or other labels. Do not invent labels
-for unlabeled images.
+for unlabeled images. On a page without indexed prose, account for every listed
+image ID explicitly: return its translated label records, or [] only if the
+image really has no translatable text.
 No code fences, explanation, or markdown outside the JSON.
 """+"\n".join(rows)
 
@@ -378,7 +380,7 @@ def document_reply_html(raw,source):
         graphics=""
         if isinstance(labels,dict):
             for fig,rows in labels.items():
-                if re.fullmatch(r"[1-9]\d?",fig) and isinstance(rows,list) and 1<=len(rows)<=40:
+                if re.fullmatch(r"[1-9]\d?",fig) and isinstance(rows,list) and (not bands or rows) and len(rows)<=40:
                     value=json.dumps(rows,ensure_ascii=False)
                     if len(value)<=12000:
                         graphics+=f'<img src="academic-figure-{k}-{fig}" data-academic-ar-labels="{escape(value,quote=True)}">'
@@ -405,6 +407,7 @@ def _canonical_articles(part):
 def _check_sections(parts,source):
     bad=[]
     cover,_=slide_originals(source)
+    figures=source_figures(source)
     for i,original in enumerate(parts,1):
         page=source[i-1]
         if (i==1 and cover) or _closing(source,page):
@@ -412,8 +415,12 @@ def _check_sections(parts,source):
         _,bands=_layout_bands(page,True)
         bands=bands or _generic_bands(page)
         if not bands:
-            # Do not silently skip a page that still carries real prose text.
-            if sum(ch.isalpha() for ch in page.get_text())>=20:
+            # _generic_bands has already excluded only recognized running margins.
+            # Do not count those headers as untranslated body text. Every figure on
+            # a figure-only page still needs labels or an explicit unlabeled marker.
+            try:
+                _figure_only_entries(original,i,figures.get(i,()))
+            except PilotFailure:
                 bad.append(i)
             continue
         part=_canonical_articles(original)
@@ -525,6 +532,49 @@ def _figure_additions(part,base,figures):
         entries[n]=(r,png,names)
         return ""
     return _IMG.sub(take,part),list(entries.values())
+
+
+def _figure_only_entries(part,page_number,figures):
+    """Check a figure-only page without requiring translation of running headers."""
+    entries={}
+    for match in _IMG.finditer(part):
+        attrs={v[1].lower():unescape(v[2] if v[2] is not None else v[3]) for v in _ATTR.finditer(match[0])}
+        ref=re.fullmatch(r"academic-figure-(\d+)-(\d+)",attrs.get("src",""),re.I)
+        if not ref:
+            raise PilotFailure("image_missing")
+        p,n=map(int,ref.groups())
+        if p!=page_number or not 1<=n<=len(figures) or n in entries:
+            raise PilotFailure("image_missing")
+        raw=attrs.get("data-academic-ar-labels","")
+        try:
+            rows=json.loads(raw)
+        except ValueError:
+            raise PilotFailure("image_missing") from None
+        if not isinstance(rows,list) or len(rows)>40:
+            raise PilotFailure("image_missing")
+        if rows and any(not _label_list(json.dumps([row],ensure_ascii=False)) for row in rows):
+            raise PilotFailure("content_missing")
+        entries[n]=(match[0],bool(rows))
+    if set(entries)!=set(range(1,len(figures)+1)) or _text(_IMG.sub("",part)):
+        raise PilotFailure("content_missing")
+    return entries
+
+
+def _render_figure_only(out,original,base,source_page,part,archive,figures):
+    """Keep the original page and use the existing safe label placement."""
+    entries=_figure_only_entries(part,source_page.number+1,figures)
+    labeled="".join(tag for tag,has_labels in entries.values() if has_labels)
+    _,additions=_figure_additions(labeled,source_page,figures)
+    out.insert_pdf(original,from_page=base.number,to_page=base.number)
+    notes=[]
+    for rect,png,names in additions:
+        if png and base.rect==source_page.rect:
+            out[-1].insert_image(rect,stream=png,keep_proportion=False)
+        else:
+            notes.append('<p dir="rtl" style="font-size:11pt">ترجمة تسميات الرسم: '+escape("؛ ".join(names))+"</p>")
+    if notes:
+        _add_arabic(out,base,"".join(notes),archive)
+    return bool(additions)
 
 
 def _paste_band(page,source,base,x0,x1,y0,y1,shift,protect=()):
@@ -996,6 +1046,9 @@ def render_preserved_translation(raw,source_path,destination,count,*,original_pa
             base=original[i-1]
             if (cover and i==1) or (strict_pairs and _closing(original,base)):
                 output.insert_pdf(original,from_page=i-1,to_page=i-1)
+                continue
+            if strict_pairs and not _document_blocks(source[i-1]):
+                arabic_found=_render_figure_only(output,original,base,source[i-1],part,archive,figures.get(i,())) or arabic_found
                 continue
             if not _text(part) and "<img" not in part.lower():
                 # Graphics-only pages may be carried through unchanged,
