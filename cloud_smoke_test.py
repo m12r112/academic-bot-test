@@ -868,6 +868,24 @@ except ValueError as exc:
 else:
     raise AssertionError("unverified background accepted")
 assert np.array_equal(uncertain,before)
+# Occluded native title must not be preferred over the visible image.
+from slide_geometry import native_words
+from slide_bilingual import _safe_erase_rect
+with pdf.open() as hidden:
+    p=hidden.new_page(width=960,height=540)
+    p.insert_text((100,100),"HIDDEN TITLE",fontsize=32)
+    overlay=Image.new("RGB",(960,540),"white")
+    from io import BytesIO
+    buf=BytesIO();overlay.save(buf,format="PNG")
+    p.insert_image(p.rect,stream=buf.getvalue(),overlay=True)
+    p.insert_text((100,480),"VISIBLE FOOTER",fontsize=24)
+    assert [w[0] for w in native_words(p)]==["visible","footer"]
+    # Only padding overlaps the neighboring glyph box.
+    q=_safe_erase_rect(p,pdf.Rect(10,10,50,30),[pdf.Rect(10,31,50,35)])
+    assert q.y1<=31.8
+    try:_safe_erase_rect(p,pdf.Rect(10,10,50,35),[pdf.Rect(10,25,50,34)])
+    except ValueError as e:assert str(e)=="slide_box_overlap"
+    else:raise AssertionError("actual source overlap accepted")
 print("SLIDE_PAIR_RENDER_PASS")
 
 # Exercise offer and translation dispatch without importing the bot or any
@@ -923,6 +941,20 @@ with tempfile.TemporaryDirectory() as d:
     assert "Arabic-only copy" in call["input"][1]["text"]
     assert base64.b64decode(call["input"][0]["data"])==contents
     assert call["generation_config"]=={"max_output_tokens":65536,"thinking_level":"medium"}
+    # A repair sends only failed physical slides, then maps the returned
+    # physical numbering back to original IDs without resending good pages.
+    with pdf.open() as deck:
+        for i in range(1,5):
+            deck.new_page(width=960,height=540).insert_text((150,100),f"Unique slide {i}")
+        all_bytes=deck.tobytes()
+    j["pages"]=(4,[])
+    j["slide_repair_codes"]={"2":"slide_text_fit","4":"slide_geometry_missing"}
+    repaired=json.loads(ns["model_request"](j,all_bytes,"translate",4,repair_pages=(2,4)))
+    assert repaired["pages"][0]["page"]==2
+    call=calls[-1]
+    with pdf.open(stream=base64.b64decode(call["input"][0]["data"]),filetype="pdf") as subset:
+        assert len(subset)==2 and "Unique slide 2" in subset[0].get_text() and "Unique slide 4" in subset[1].get_text()
+    assert "physical attachment order" in call["input"][1]["text"]
 print("SLIDE_DIRECT_PROVIDER_PASS")
 
 # Confirm the mixed scanned deck receives direct PDF and does not incur a
