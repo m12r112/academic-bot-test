@@ -17,6 +17,20 @@ def slide_layout(doc):
         abs(p.rect.width-w)<2 and abs(p.rect.height-h)<2 for p in doc)
 
 
+def slide_copy_layout(doc):
+    """Recognize uniform standard widescreen, 16:10 and classic 4:3 slides.
+    Landscape A4/Letter are deliberately excluded.
+    """
+    if not len(doc):
+        return False
+    w,h=doc[0].rect.width,doc[0].rect.height
+    return h>0 and any(abs(w/h-r)<.035 for r in (16/9,16/10,4/3)) and all(
+        abs(p.rect.width-w)<2 and abs(p.rect.height-h)<2 for p in doc)
+
+def is_slide_copy_pdf(path):
+    with pdf.open(path) as doc:
+        return slide_copy_layout(doc)
+
 def mixed_rebuilt(doc):
     return bool(doc and ((doc.metadata or {}).get("keywords") or "").startswith("academic-ocr-rebuilt:"))
 
@@ -118,4 +132,5 @@ def save_translation(parts, path):
             with pdf.open(stream=stream.getvalue(), filetype="pdf") as section:
                 doc.insert_pdf(section)
         doc.save(path)
+
 
