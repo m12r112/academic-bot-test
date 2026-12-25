@@ -432,6 +432,56 @@ def _native_style(page,regions,b):
         b.pop("runs",None)
     return b
 
+def _safe_erase_rect(page,rect,other_regions):
+    # A padded mask may collide with a neighboring label even though their
+    # independently measured glyph boxes do not. Reduce only the padding.
+    # A real overlap is still rejected.
+    for pad in (2.6,1.3,0):
+        q=(rect+pdf.Rect(-pad,-pad,pad,pad))&page.rect
+        if not any((q&r).get_area()>.2*r.get_area() for r in other_regions):
+            return q
+    raise ValueError("slide_box_overlap")
+
+def _expanded_native_target(page,target,rect,other_regions,image,centered=False):
+    # Keep the same panel and anchor. Inspect the already-cleaned background
+    # before enlarging a native text box into a blank area.
+    q=pdf.Rect(target)
+    lo=max(page.rect.x0,q.x0-min(120,rect.width*.65))
+    hi=min(page.rect.x1,q.x1+min(120,rect.width*.65)) if centered else q.x1
+    limit=min(page.rect.y1,q.y1+max(6,min(24,rect.height*.55)))
+    for r in other_regions:
+        if min(q.x1,r.x1)>max(q.x0,r.x0) and r.y0>=q.y1-1:
+            limit=min(limit,r.y0-1)
+        if min(q.y1,r.y1)>max(q.y0,r.y0):
+            if r.x1<=q.x0+1:lo=max(lo,r.x1+2)
+            if r.x0>=q.x1-1:hi=min(hi,r.x0-2)
+    if centered:
+        delta=max(0,min(q.x0-lo,hi-q.x1));lo=q.x0-delta;hi=q.x1+delta
+    proposal=pdf.Rect(min(q.x0,lo),q.y0,max(q.x1,hi),max(q.y1,limit))
+    if any((proposal&r).get_area()>(q&r).get_area()+1 for r in other_regions):
+        return q
+    x0,y0,x1,y1=_pixels(q,image.shape,page.rect)
+    base=image[y0:y1,x0:x1]
+    if not base.size:return q
+    refer=np.median(base.reshape(-1,3),axis=0)
+    a,b,c,d=_pixels(proposal,image.shape,page.rect)
+    area=image[b:d,a:c].astype(np.float32)
+    if not area.size:return q
+    if (np.linalg.norm(area-refer,axis=2)<28).mean()>=.985:
+        return proposal
+    return q
+
+def _separate_native_target(target,rect,other_regions):
+    q=pdf.Rect(target)
+    for r in other_regions:
+        if min(rect.x1,r.x1)<=max(rect.x0,r.x0):continue
+        cy=(rect.y0+rect.y1)/2;ry=(r.y0+r.y1)/2
+        if ry>cy and r.y0<q.y1 and r.y0>=cy:
+            q.y1=min(q.y1,(rect.y1+r.y0)/2-1)
+        if ry<cy and r.y1>q.y0 and r.y1<=cy:
+            q.y0=max(q.y0,(rect.y0+r.y1)/2+1)
+    return q if not q.is_empty else target
+
 def _local_target(page,rect,b,plain):
     pad=max(2,rect.height*.12)
     # The measured bounding box, not the shifted Gemini target, sets location.
@@ -531,9 +581,7 @@ def _render_arabic(page,out,payload):
         for rect,b,regions in located:
             if b.get("keep",False):continue
             for q in regions:
-                q=(q+pdf.Rect(-2.6,-2.6,2.6,2.6))&page.rect
-                if any((q&r).get_area()>.2*r.get_area() for r,other,rs in located if other is not b for r in rs):
-                    raise ValueError("slide_box_overlap")
+                q=_safe_erase_rect(page,q,[r for _,other,rs in located if other is not b for r in rs])
                 colors=list(dict.fromkeys([b["color"]]+[r["color"] for r in b.get("runs",[]) if isinstance(r,dict) and isinstance(r.get("color"),str)]))
                 if len(colors)==1:
                     color=_background_color(image,q,page.rect,colors[0])
@@ -568,7 +616,9 @@ def _render_arabic(page,out,payload):
     dest.insert_image(dest.rect,stream=png)
     archive=pdf.Archive()
     drawn=[]
-    for rect,b,target in adjusted:
+    # Lay out the tightest labels first so a large heading cannot consume
+    # the only usable area of a small adjacent label.
+    for rect,b,target in sorted(adjusted,key=lambda row: row[2].get_area()):
         if b.get("keep",False):
             continue
         size=max(7,min(96,float(b["font_size"])*page.rect.height/1000))
@@ -577,36 +627,54 @@ def _render_arabic(page,out,payload):
         # repeat the same draw into the final PDF; no hidden OCR layer.
         rendered=b
         glyphs=None
+        collision_seen=False
         # Prefer the source style. Some serif Arabic fonts expose ligatures
         # incorrectly when extracting PDF text. Fall back locally to the
         # Arabic sans face only if the requested face fails text integrity.
-        for candidate in (b,{**b,"serif":False}) if b.get("serif") else (b,):
-            with pdf.open() as probe:
-                trial=probe.new_page(width=target.width,height=target.height)
-                spare,_=trial.insert_htmlbox(trial.rect,_text_story(candidate,size,archive),scale_low=scale_low)
-                if spare<0:
-                    continue
-                expected=Counter(_compact(b["arabic"]))
-                actual=Counter(_compact(trial.get_text()))
-                if any(actual[c]<n for c,n in expected.items()):
-                    continue
-                # PDF font boxes include blank ascenders/descenders. Measure
-                # the painted alpha instead, otherwise adjacent slide rows
-                # can be falsely reported as overlapping.
-                pix=trial.get_pixmap(matrix=pdf.Matrix(2,2),alpha=True)
-                alpha=np.frombuffer(pix.samples,dtype=np.uint8).reshape(pix.height,pix.width,pix.n)[:,:,-1]>16
-                used=np.flatnonzero(alpha.any(axis=1))
-                glyphs=[]
-                for band in np.split(used,np.where(np.diff(used)>1)[0]+1):
-                    if not len(band):
+        attempts=[(target,scale_low,size)]
+        others=[r for r,other,_ in adjusted if other is not b]
+        separated=_separate_native_target(target,rect,others)
+        expanded=_expanded_native_target(page,separated,rect,others,image,b.get("align")=="center")
+        smaller=max(.55,min(1,9/size))
+        if native_only and not plain and b.get("align")=="center" and expanded.width>target.width*1.15:
+            attempts.insert(0,(expanded,scale_low,size))
+        attempts.append((separated,min(scale_low,smaller),size))
+        attempts.append((expanded,min(scale_low,smaller),size))
+        attempts.append((separated,min(scale_low,smaller),max(9,size*.86)))
+        for attempt_target,attempt_scale,attempt_size in attempts:
+            for candidate in (b,{**b,"serif":False}) if b.get("serif") else (b,):
+                with pdf.open() as probe:
+                    trial=probe.new_page(width=attempt_target.width,height=attempt_target.height)
+                    spare,_=trial.insert_htmlbox(trial.rect,_text_story(candidate,attempt_size,archive),scale_low=attempt_scale)
+                    if spare<0:
                         continue
-                    xs=np.flatnonzero(alpha[band].any(axis=0))
-                    glyphs.append(pdf.Rect(target.x0+xs[0]/2,target.y0+band[0]/2,
-                                           target.x0+(xs[-1]+1)/2,target.y0+(band[-1]+1)/2))
-                rendered=candidate
-                break
+                    expected=Counter(_compact(b["arabic"]))
+                    actual=Counter(_compact(trial.get_text()))
+                    if any(actual[c]<n for c,n in expected.items()):
+                        continue
+                    pix=trial.get_pixmap(matrix=pdf.Matrix(2,2),alpha=True)
+                    alpha=np.frombuffer(pix.samples,dtype=np.uint8).reshape(pix.height,pix.width,pix.n)[:,:,-1]>16
+                    used=np.flatnonzero(alpha.any(axis=1))
+                    glyphs=[]
+                    for band in np.split(used,np.where(np.diff(used)>1)[0]+1):
+                        if not len(band):
+                            continue
+                        xs=np.flatnonzero(alpha[band].any(axis=0))
+                        glyphs.append(pdf.Rect(attempt_target.x0+xs[0]/2,attempt_target.y0+band[0]/2,
+                                               attempt_target.x0+(xs[-1]+1)/2,attempt_target.y0+(band[-1]+1)/2))
+                    if (not glyphs or any((g&v).get_area()>.16*min(g.get_area(),v.get_area())
+                            for g in glyphs for v in drawn if v.get_area()>0)
+                            or any((g&q).get_area()>.15*g.get_area() for g in glyphs
+                                   for q,other in rows if other is not b and other.get("keep",False))):
+                        collision_seen=True
+                        glyphs=None
+                        continue
+                    rendered=candidate
+                    target,scale_low,size=attempt_target,attempt_scale,attempt_size
+                    break
+            if glyphs is not None:break
         if glyphs is None:
-            raise ValueError("slide_text_fit")
+            raise ValueError("slide_text_overlap" if collision_seen else "slide_text_fit")
         if not glyphs or any((g&v).get_area()>.16*min(g.get_area(),v.get_area()) for g in glyphs for v in drawn if v.get_area()>0):
             raise ValueError("slide_text_overlap")
         if any((g&q).get_area()>.15*g.get_area() for g in glyphs for q,other in rows if other is not b and other.get("keep",False)):
