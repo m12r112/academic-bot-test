@@ -688,3 +688,35 @@ with tempfile.TemporaryDirectory() as d:
     exec(compile(ast.Module(body=[funcs["perform_ocr"]],type_ignores=[]),"ocr-partial-code-review","exec"),ns)
     assert list(ns["perform_ocr"](job,[0,1]))==[1,2] and calls==[(0,1),(1,)]
 print("OCR_PARTIAL_CODE_REVIEW_PASS")
+
+# On an explicit retry with a missing page and a cached failed page, the
+# newly sent page is not charged twice even if the whole batch still fails.
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d);src=d/"original.pdf"
+    with pdf.open() as source:
+        source.new_page().insert_text((40,40),"One")
+        source.new_page().insert_text((40,40),"Two")
+        source.save(src)
+    job={"id":"mixed-retry","mode":"translate","pages":(2,[0,1]),"dir":d,"file":src}
+    def row(i,valid=False):
+        return {"page":i+1,"index":i,"visuals":[],"lines":[{"text":"Exact","html":"Exact" if valid else "Wrong",
+               "box":[20,20,600,200],"font_size":20,"color":"#000000","inside_visual":False}]}
+    (d/"ocr-translation-rebuild-v1-1.json").write_text(json.dumps(row(0)))
+    (d/"last-job-failure.json").write_text(json.dumps({"ocr_failures":{"1":"OCR_TEXT_FIT","2":"OCR_PAGE_MAP"}}))
+    calls=[]
+    def fetch(j,original,indices):
+        calls.append(tuple(indices))
+        if indices==[1]:
+            return {1:row(1)}
+        assert indices==[0] and j["ocr_repair_codes"]=={1:"OCR_TEXT_HTML_MISMATCH"}
+        return {0:row(0,True)}
+    ns={"pdf":pdf,"json":json,"fetch_ocr_pages":fetch}
+    exec(compile(ast.Module(body=[funcs["perform_ocr"]],type_ignores=[]),"ocr-mixed-cached-retry","exec"),ns)
+    try:
+        list(ns["perform_ocr"](job,[0,1]))
+    except MixedOCRCheck as e:
+        assert e.failures=={2:"OCR_TEXT_HTML_MISMATCH"}
+    else:
+        raise AssertionError("the rejected fresh page must remain pending")
+    assert calls==[(1,),(0,)] and (d/"ocr-rendered-v2-1.pdf").exists()
+print("OCR_CACHED_AND_FRESH_RETRY_PASS")
