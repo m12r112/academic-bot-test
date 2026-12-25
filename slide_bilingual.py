@@ -696,14 +696,21 @@ def _text_story(b,size,archive):
     runs=b.get("runs")
     if isinstance(runs,list) and runs and all(isinstance(r,dict) and isinstance(r.get("arabic"),str) for r in runs):
         if _compact("".join(r["arabic"] for r in runs))!=_compact(b["arabic"]):
-            raise ValueError("slide_style_missing")
+            # Redundant uniform-style runs need not duplicate the entire
+            # translation. Keep the complete authoritative Arabic block only
+            # when no supplied run specifies different emphasis.
+            style_key=lambda r:(_normalize_color(r.get("color")),*(bool(r.get(k,b.get(k))) for k in ("bold","italic","serif")))
+            if all(style_key(r)==style_key(b) for r in runs):
+                runs=[]
+            else:
+                raise ValueError(f"slide_style_missing_b{b.get('_slide_block_index',1)}")
         parts=[]
         for r in runs:
             c=_normalize_color(r.get("color"))
             if c is None:raise ValueError("slide_color")
             key=(int(c[1:],16),size,bool(r.get("bold",b.get("bold"))),bool(r.get("italic",b.get("italic"))),bool(r.get("serif",b.get("serif"))),0)
             parts.append('<span style="'+style_css(key)+'">'+escape(r["arabic"]).replace("\n","<br>")+"</span>")
-        body="".join(parts)
+        if parts:body="".join(parts)
     html='<div dir="rtl" style="'+style+';text-align:'+align+';margin:0;padding:0">'+body+"</div>"
     return pdf.Story(html,user_css=font_css(archive)+"\nbody,div {margin:0;padding:0;line-height:1.05}",archive=archive)
 
@@ -763,7 +770,9 @@ def _render_arabic(page,out,payload):
         for rect,b,regions in located:
             if b.get("keep",False):continue
             for q in regions:
-                q=_safe_erase_rect(page,q,[r for _,other,rs in located if other is not b for r in rs])
+                try:q=_safe_erase_rect(page,q,[r for _,other,rs in located if other is not b for r in rs])
+                except ValueError as error:
+                    raise ValueError(f"slide_box_overlap_b{b['_slide_block_index']}") from error
                 if b.get("color") is None:
                     try:b["color"]=_background_color(image,q,page.rect,None)
                     except ValueError as error:raise ValueError(f"slide_color_b{b['_slide_block_index']}") from error
