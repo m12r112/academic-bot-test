@@ -39,8 +39,10 @@ bot_tree=ast.parse(Path("bot.py").read_text(encoding="utf-8"))
 funcs={n.name:n for n in bot_tree.body if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef))}
 process=funcs["process"]
 assert any(isinstance(k,ast.keyword) and k.arg=="caption"
-           and isinstance(k.value,ast.Call) and isinstance(k.value.func,ast.Name)
-           and k.value.func.id=="token_report" for k in ast.walk(process))
+           and isinstance(k.value,ast.Name) and k.value.id=="caption" for k in ast.walk(process))
+assert any(isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=="caption" for t in n.targets)
+           and isinstance(n.value,ast.Call) and isinstance(n.value.func,ast.Name)
+           and n.value.func.id=="token_report" for n in ast.walk(process))
 assert any(isinstance(n,ast.Call) and isinstance(n.func,ast.Name) and n.func.id=="token_report"
            and any(k.arg=="interrupted" and isinstance(k.value,ast.Constant) and k.value.value is True
                    for k in n.keywords) for n in ast.walk(process))
@@ -1169,3 +1171,91 @@ with tempfile.TemporaryDirectory() as d:
         else:raise AssertionError("geometry failure accepted")
     finally:sb._render_arabic=old
 print("SLIDE_PRIVATE_GEOMETRY_DIAGNOSTIC_PASS")
+
+# Rescue flow: local retry is fresh, only rejected slides go to Gemini once,
+# and an unmaskable slide still has a complete verified non-destructive copy.
+from collections import Counter
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d);src=d/"source.pdf"
+    with pdf.open() as doc:
+        for _ in range(2):
+            p=doc.new_page(width=960,height=540)
+            p.draw_rect(pdf.Rect(20,120,270,400),fill=(.3,.7,.5),color=None)
+            p.insert_text((340,90),"General features",fontsize=24)
+        doc.save(src)
+    rows=[{"original":"General features","arabic":"السمات العامة","box":[350,110,560,185],
+           "color":"#000000","font_size":45,"bold":False,"align":"right"}]
+    payload={i:{"page":i,"blocks":rows} for i in (1,2)}
+    old=sb._render_arabic
+    seen=[]
+    try:
+        def narrow_succeeds(page,out,payload,*,narrow=False):
+            seen.append((page.number,narrow))
+            if page.number==1 and not narrow:
+                out.new_page(width=960,height=540)
+                raise ValueError("slide_mask_uncertain_b1")
+            return old(page,out,payload,narrow=narrow)
+        sb._render_arabic=narrow_succeeds
+        assert sb.render_slide_pairs(src,d/"narrow.pdf",payload)==[]
+        assert seen==[(0,False),(1,False),(1,True)]
+        with pdf.open(d/"narrow.pdf") as out:assert len(out)==4
+        def mask_fails(page,out,payload,*,narrow=False):
+            if page.number==1:
+                # A partial page written by the failed renderer is discarded.
+                out.new_page(width=960,height=540)
+                raise ValueError("slide_mask_uncertain_b1")
+            return old(page,out,payload,narrow=narrow)
+        sb._render_arabic=mask_fails
+        assert sb.render_slide_pairs(src,d/"rescued.pdf",payload,fallback_pages=(2,))==[2]
+        with pdf.open(src) as source,pdf.open(d/"rescued.pdf") as out:
+            assert len(out)==4
+            for i in range(2):assert out[2*i].get_pixmap().samples==source[i].get_pixmap().samples
+            assert out[3].rect.height>source[1].rect.height
+            assert out[3].get_pixmap(clip=source[1].rect).samples==source[1].get_pixmap().samples
+            assert "General features" in out[3].get_text()
+            arabic=out[3].get_text(clip=pdf.Rect(0,540,960,out[3].rect.height))
+            assert all(Counter(sb._compact(arabic))[c]>=n for c,n in Counter(sb._compact(rows[0]["arabic"])).items())
+            assert any(t["opacity"]>0 for t in out[3].get_texttrace())
+        # A mask failure cannot turn missing Arabic into a successful PDF.
+        missing={1:payload[1],2:{"blocks":[{**rows[0],"arabic":""}]}}
+        try:sb.render_slide_pairs(src,d/"missing.pdf",missing,fallback_pages=(2,))
+        except SlideCopyCheck:pass
+        else:raise AssertionError("missing translation delivered")
+        assert not (d/"missing.pdf").exists()
+        # An existing Arabic block does not excuse an omitted second label.
+        with pdf.open() as more:
+            for n in range(2):
+                pg=more.new_page(width=960,height=540)
+                pg.insert_text((340,90),"General features",fontsize=24)
+                if n==1:pg.insert_text((340,300),"Additional missing label",fontsize=24)
+            more.save(d/"more.pdf")
+        try:sb.render_slide_pairs(d/"more.pdf",d/"omitted.pdf",payload,fallback_pages=(2,))
+        except SlideCopyCheck:pass
+        else:raise AssertionError("untranslated original label delivered")
+        assert not (d/"omitted.pdf").exists()
+        # Real bot entry point; model responses mocked, no API.
+        calls=[]
+        def request(j,contents,mode,count,**kw):
+            calls.append(kw.get("repair_pages",()))
+            return json.dumps({"pages":[payload[2]] if kw else list(payload.values())},ensure_ascii=False)
+        ns={"pdf":pdf,"json":json,"hashlib":hashlib,"model_request":request}
+        exec(compile(ast.Module(body=[funcs["perform_slide_translation"]],type_ignores=[]),"slide-rescue","exec"),ns)
+        job={"id":"rescue","mode":"translate","slide_copy":True,"pages":(2,[]),"dir":d,"file":src}
+        assert list(ns["perform_slide_translation"](job))==[2]
+        assert calls==[(),(2,)] and job["slide_fallback_pages"]==[2]
+        assert json.loads((d/"slide-fallback-pages.json").read_text())==[2]
+        assert list(ns["perform_slide_translation"](job))==[2] and len(calls)==2
+        # A correction response that cannot be received must not destroy the
+        # complete first response or force retransmission of the whole file.
+        other=d/"provider-unavailable";other.mkdir()
+        calls.clear()
+        def unavailable(j,contents,mode,count,**kw):
+            calls.append(kw.get("repair_pages",()))
+            if kw:raise ConnectionError("synthetic provider offline")
+            return json.dumps({"pages":list(payload.values())},ensure_ascii=False)
+        ns["model_request"]=unavailable
+        other_job={**job,"dir":other}
+        assert list(ns["perform_slide_translation"](other_job))==[2]
+        assert calls==[(),(2,)] and other_job["slide_fallback_pages"]==[2]
+    finally:sb._render_arabic=old
+print("SLIDE_LOCAL_RETRY_SCOPED_REPAIR_AND_FALLBACK_PASS")
