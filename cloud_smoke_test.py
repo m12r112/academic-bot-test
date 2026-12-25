@@ -781,6 +781,36 @@ with tempfile.TemporaryDirectory() as d:
         raise AssertionError("missing page must not be delivered")
     assert not (d/"bad.pdf").exists()
     assert parse_slide_reply('{"pages":[{"page":1,"blocks":[]},{"page":2,"blocks":',2)=={1:{"page":1,"blocks":[]}}
+    # Misregistered AI rectangles must be snapped to independent local words,
+    # so the visible raster copy cannot carry the English from the old boxes.
+    shifted=[{**b,"box":[b["box"][0]+25,b["box"][1]+30,b["box"][2]+25,b["box"][3]+30]} for b in boxes]
+    render_slide_pairs(original,d/"misregistered.pdf",{1:{"page":1,"blocks":shifted},2:{"page":2,"blocks":shifted}})
+    with pdf.open(d/"misregistered.pdf") as out:
+        assert out[0].get_pixmap().samples==original_pixels[0]
+        assert out[2].get_pixmap().samples==original_pixels[1]
+        from slide_geometry import raster_words
+        scan=out[3].get_pixmap(matrix=pdf.Matrix(2,2),colorspace=pdf.csRGB,alpha=False)
+        pixels=np.array(Image.frombytes("RGB",(scan.width,scan.height),scan.samples))
+        assert not any(w[0] in ("cartilage","general","features") for w in raster_words(pixels,out[3].rect))
+    with pdf.open() as white:
+        p=white.new_page(width=960,height=540)
+        p.insert_text((30,90),"First ",fontsize=30,color=(0,0,0))
+        p.insert_text((98,90),"red text",fontsize=30,color=(1,0,0),fontname="hebo")
+        p.insert_text((30,160),"Second statement",fontsize=30)
+        white.save(d/"white.pdf")
+    native_rows=[{"original":"First red text","arabic":"أول نص أحمر","box":coord((25,55,245,100)),
+        "color":"#000000","font_size":56,"align":"left","runs":[
+          {"original":"First","arabic":"أول ","color":"#000000"},
+          {"original":"red text","arabic":"نص أحمر","color":"#000000"}]},
+        {"original":"Second statement","arabic":"الجملة الثانية","box":coord((25,120,280,170)),"color":"#000000","font_size":56,"align":"left"}]
+    render_slide_pairs(d/"white.pdf",d/"white-out.pdf",{1:{"page":1,"blocks":native_rows}})
+    with pdf.open(d/"white-out.pdf") as result:
+        spans=[sp for b in result[1].get_text("dict")["blocks"] for line in b.get("lines",[]) for sp in line["spans"]]
+        assert any(sp["color"]==0xff0000 and sp["flags"]&16 for sp in spans)
+        assert max(sp["bbox"][2] for sp in spans)>920
+        assert min(sp["bbox"][0] for sp in spans)>600
+        assert not any("First" in sp["text"] or "Second" in sp["text"] for sp in spans)
+
     # A bad optional target must not discard an otherwise valid page.
     bad_targets=({**boxes[0],"target":[0,0,5,5]}, {**boxes[0],"target":[0,0,1001]},
                  {**boxes[0],"target":[0,0,1000,1000]})
