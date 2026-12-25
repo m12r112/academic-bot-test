@@ -720,3 +720,139 @@ with tempfile.TemporaryDirectory() as d:
         raise AssertionError("the rejected fresh page must remain pending")
     assert calls==[(1,),(0,)] and (d/"ocr-rendered-v2-1.pdf").exists()
 print("OCR_CACHED_AND_FRESH_RETRY_PASS")
+
+
+# Slide-only paired copy path: preserve source and graphics, real Arabic text.
+from slide_bilingual import slide_copy_layout,render_slide_pairs,SlideCopyCheck,slide_schema,parse_slide_reply
+from PIL import Image
+import numpy as np
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    original=d/"slide.pdf"
+    with pdf.open() as native:
+        p=native.new_page(width=960,height=540)
+        p.draw_rect(pdf.Rect(20,20,940,520),fill=(.93,.8,.9),color=(.4,.3,.6))
+        p.draw_rect(pdf.Rect(30,120,270,370),fill=(.2,.7,.8),color=None)
+        p.insert_text((340,90),"Types of Cartilage",fontsize=24,fontname="hebo")
+        p.insert_text((340,170),"General features",fontsize=20,fontname="hebo")
+        pix=p.get_pixmap(matrix=pdf.Matrix(2,2),alpha=False)
+        with pdf.open() as doc:
+            doc.insert_pdf(native)
+            doc.new_page(width=960,height=540).insert_image(p.rect,pixmap=pix)
+            doc.save(original)
+    def coord(r):
+        return [round(r[0]/960*1000),round(r[1]/540*1000),round(r[2]/960*1000),round(r[3]/540*1000)]
+    with pdf.open(original) as source:
+        assert slide_copy_layout(source)
+        boxes=[]
+        for block in source[0].get_text("dict")["blocks"]:
+            for line in block.get("lines",[]):
+                text="".join(s["text"] for s in line["spans"])
+                r=pdf.Rect(line["bbox"])+pdf.Rect(-3,-3,3,3)
+                boxes.append({"original":text,"arabic":{"Types of Cartilage":"أنواع الغضاريف","General features":"السمات العامة"}[text],
+                    "box":coord(r),"target":coord(r+pdf.Rect(0,0,60,0)),"color":"#000000",
+                    "font_size":round(line["spans"][0]["size"]/540*1000),"bold":True,"align":"right"})
+        assert not source[1].get_text().strip()
+        original_pixels=[p.get_pixmap().samples for p in source]
+    payload={i:{"page":i,"blocks":boxes} for i in (1,2)}
+    render_slide_pairs(original,d/"paired.pdf",payload)
+    with pdf.open(d/"paired.pdf") as out:
+        assert len(out)==4
+        for n in (0,1):
+            assert out[n*2].get_pixmap().samples==original_pixels[n]
+            translated=out[n*2+1]
+            assert any("\u0600"<=c<="\u06ff" or "\ufe70"<=c<="\ufeff" for c in translated.get_text())
+            assert all(t["opacity"]>0 for t in translated.get_texttrace())
+            assert "Types of Cartilage" not in translated.get_text()
+            # The photograph/graphic region must remain its original color.
+            pix=translated.get_pixmap(clip=pdf.Rect(50,150,250,340))
+            assert max(abs(a-b) for a,b in zip(pix.pixel(20,20),(51,178,204)))<=5
+    with pdf.open() as ordinary:
+        ordinary.new_page(width=595,height=842);assert not slide_copy_layout(ordinary)
+    with pdf.open() as ordinary:
+        ordinary.new_page(width=842,height=595);assert not slide_copy_layout(ordinary)
+    with pdf.open() as classic:
+        classic.new_page(width=720,height=540);assert slide_copy_layout(classic)
+    try:
+        render_slide_pairs(original,d/"bad.pdf",{1:payload[1]})
+    except SlideCopyCheck as exc:
+        assert exc.slide_failures=={2:"slide_page_map"}
+    else:
+        raise AssertionError("missing page must not be delivered")
+    assert not (d/"bad.pdf").exists()
+    assert parse_slide_reply('{"pages":[{"page":1,"blocks":[]},{"page":2,"blocks":',2)=={1:{"page":1,"blocks":[]}}
+print("SLIDE_PAIR_RENDER_PASS")
+
+# Exercise offer and translation dispatch without importing the bot or any
+# credentials. OCR and ordinary PDF flows are protected by the previous suite.
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d); src=d/"original.pdf"
+    with pdf.open() as doc:
+        doc.new_page(width=960,height=540).insert_text((150,100),"Hello slide",fontsize=24)
+        doc.save(src)
+    sample={"pages":[{"page":1,"blocks":[{"original":"Hello slide","arabic":"مرحباً بالسلايد","box":[152,125,330,205],
+                "target":[150,125,400,207],"color":"#000000","font_size":40,"bold":False}]}]}
+    calls=[]
+    def request(j,contents,mode,count,**kw):
+        calls.append((mode,count,kw))
+        return json.dumps(sample,ensure_ascii=False)
+    ns={"pdf":pdf,"json":json,"hashlib":hashlib,"model_request":request}
+    exec(compile(ast.Module(body=[funcs["perform_slide_translation"],funcs["perform_translation"]],type_ignores=[]),"slide-dispatch","exec"),ns)
+    job={"id":"slide","mode":"translate","slide_copy":True,"pages":(1,[0]),"dir":d,"file":src}
+    assert list(ns["perform_translation"](job,"pdf"))==[1]
+    assert calls==[("translate",1,{})]
+    assert (d/"slide-copy-response.json").is_file()
+    assert list(ns["perform_translation"](job,"pdf"))==[1] and len(calls)==1
+    with pdf.open(d/"translation-html.pdf") as out:
+        assert len(out)==2
+print("SLIDE_COPY_DISPATCH_PASS")
+
+# Actual request routing: slides use direct spatial translation JSON; regular
+# PDF/standalone OCR behavior remains covered by the preceding tests.
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    with pdf.open() as source:
+        source.new_page(width=960,height=540).insert_text((150,100),"Slide test")
+        contents=source.tobytes()
+    calls=[]
+    class MockSlideClient:
+        def __init__(self,**kw):
+            self.interactions=SimpleNamespace(create=self.create)
+        def create(self,**kw):
+            calls.append(kw)
+            return SimpleNamespace(status="completed",output_text='{"pages":[{"page":1,"blocks":[]}]}',usage={})
+        def close(self): pass
+    ns={"ROOT":d,"DATA":d,"pdf":pdf,"json":json,"re":re,"base64":base64,"time":time,
+        "os":SimpleNamespace(environ={"GEMINI_TRANSLATION_MODEL":"gemini-helium","GEMINI_API_KEY":"synthetic"}),
+        "genai":SimpleNamespace(Client=MockSlideClient,types=SimpleNamespace(HttpOptions=lambda **k:k,HttpRetryOptions=lambda **k:k)),
+        "reserve":lambda *a:None,"limits_file":lambda *a:(),"call_with_service_retry":lambda fn:fn(),
+        "register_429":lambda *a:None,"record_usage":lambda *a,**kw:None,
+        "model_result":lambda a,b:{"status":a.status,"codes":[],"max_output_tokens":b}}
+    exec(compile(ast.Module(body=[funcs["model_request"]],type_ignores=[]),"slide-request-smoke","exec"),ns)
+    j={"mode":"translate","id":"slide","dir":d,"slide_copy":True,"pages":(1,[0])}
+    assert json.loads(ns["model_request"](j,contents,"translate",1))["pages"][0]["page"]==1
+    call=calls[-1]
+    assert call["response_format"]["schema"]==slide_schema()
+    assert "Arabic-only copy" in call["input"][1]["text"]
+    assert base64.b64decode(call["input"][0]["data"])==contents
+    assert call["generation_config"]=={"max_output_tokens":65536,"thinking_level":"medium"}
+print("SLIDE_DIRECT_PROVIDER_PASS")
+
+# Confirm the mixed scanned deck receives direct PDF and does not incur a
+# separate OCR quote. Portrait documents still receive the old convert action.
+import asyncio
+class MockOffer:
+    def __init__(self): self.msg=[]
+    async def send_message(self, chat,text,**kw): self.msg.append((text,kw))
+ns={"setting_number":lambda key:250 if "IQD" in key else 10,
+    "keyboard":lambda rows,j:rows}
+exec(compile(ast.Module(body=[funcs["quote"],funcs["offer"]],type_ignores=[]),"slide-offer-smoke","exec"),ns)
+b=MockOffer()
+j={"id":"slide-quote","mode":"translate","chat":1,"slides":True,"slide_copy":True,"pages":(2,[1]),"speed":"standard"}
+asyncio.run(ns["offer"](b,j))
+assert "المجموع: 250 د.ع" in b.msg[-1][0] and "لا يوجد تحويل OCR منفصل" in b.msg[-1][0]
+assert b.msg[-1][1]["reply_markup"][0][0][1]=="pdf"
+j={"id":"normal-quote","mode":"translate","chat":1,"pages":(2,[1]),"speed":"standard"}
+asyncio.run(ns["offer"](b,j))
+assert "المجموع: 750 د.ع" in b.msg[-1][0] and b.msg[-1][1]["reply_markup"][0][0][1]=="convert"
+print("SLIDE_ONLY_OFFER_PASS")
