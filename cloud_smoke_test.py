@@ -273,3 +273,50 @@ with pdf.open() as doc:
             {"text":"التسمية الثانية","box":[600,650,850,750]}]
     translated=pdf.Pixmap(_localized_crop(pix,json.dumps(labels,ensure_ascii=False)))
     assert translated.width>pix.width and translated.height>=pix.height
+
+# Source color, size, bold and italic must survive actual Arabic PDF rendering.
+from unicodedata import normalize
+from arabic_style import font_css
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    with pdf.open() as source:
+        page=source.new_page(width=595,height=842)
+        page.insert_text((65,90),"Red bold heading",fontname="hebo",fontsize=18,color=(.7,0,0))
+        page.insert_text((65,150),"Blue italic text",fontname="heit",fontsize=14,color=(0,0,.8))
+        page.insert_text((65,210),"Plain scientific text",fontname="helv",fontsize=12)
+        page.insert_text((186,210),"Important",fontname="hebo",fontsize=12,color=(.6,0,.5))
+        assert len(_document_blocks(page))==3
+        payload={"pages":{"1":{"text":{"1":"عنوان أحمر","2":"نص مائل أزرق",
+                                            "3":"نص علمي [[S1]]مهم[[/S1]]"},"figures":{}}}}
+        raw=document_reply_html(json.dumps(payload,ensure_ascii=False),source)
+        assert "color:#b30000" in raw and "font-weight:bold" in raw and "font-style:italic" in raw
+        assert "[[S1]]" not in raw and "color:#990080" in raw
+        source.save(d/"source.pdf")
+    render_preserved_translation(raw,d/"source.pdf",d/"result.pdf",1,strict_pairs=True)
+    with pdf.open(d/"result.pdf") as out:
+        spans=[s for p in out for b in p.get_text("dict")["blocks"] for l in b.get("lines",[]) for s in l["spans"]
+               if re.search(r"[\u0621-\u064a]",normalize("NFKC",s["text"]))]
+        assert any(s["color"]==0xb30000 and s["flags"]&16 and abs(s["size"]-18)<.1 for s in spans)
+        assert any(s["color"]==0x0000cc and s["flags"]&2 and abs(s["size"]-14)<.1 for s in spans)
+        assert any(s["color"]==0x990080 and s["flags"]&16 for s in spans)
+
+# Expanded translated graphic is placed once, not appended as a second
+# source/translation pair; the figure-only source page and header remain.
+with pdf.open() as source,pdf.open() as artwork,pdf.open() as output:
+    art=artwork.new_page(width=400,height=300)
+    for x in range(0,400,8):
+        art.draw_rect(pdf.Rect(x,0,x+4,300),fill=(.1,.2,.3),color=None)
+    for i in range(3):
+        page=source.new_page(width=595,height=842)
+        page.insert_text((72,36),"Repeated source header",fontsize=10)
+        if i==1:
+            page.insert_image(pdf.Rect(100,150,500,450),pixmap=art.get_pixmap(alpha=False))
+        else:
+            page.insert_text((72,180),"Body text",fontsize=14)
+    payload={"pages":{"2":{"text":{},"figures":{"1":[
+        {"text":"التسمية الأولى","box":[100,100,350,200]},
+        {"text":"التسمية الثانية","box":[600,650,850,750]}]}}}}
+    raw=document_reply_html(json.dumps(payload,ensure_ascii=False),source)
+    assert _render_figure_only(output,source,source[1],source[1],
+             re.search(r'<section[^>]*>(.*?)</section>',raw,re.S)[1],pdf.Archive(),source_figures(source)[2])
+    assert len(output)==1 and "Repeated source header" in output[0].get_text()
