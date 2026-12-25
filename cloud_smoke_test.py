@@ -113,14 +113,16 @@ with tempfile.TemporaryDirectory() as d:
         source.new_page().insert_text((72,120),label,fontsize=18)
     data=source.tobytes()
     args=[]
+    scopes=[]
     class MockClient:
         def __init__(self, **kwargs):
             self.interactions=SimpleNamespace(create=self.create)
         def create(self, **kwargs):
             args.append(kwargs)
-            keys=kwargs["response_format"]["schema"]["properties"]["pages"]["properties"]
-            payload={"pages":{i:{"text":{k:"انتقال الحرارة" for k in v["properties"]["text"]["required"]},
-                                 "figures":{}} for i,v in keys.items()}}
+            # Use the actual source index, not a schema which repeats every ID.
+            payload={"pages":{str(i):{"text":{str(k):"انتقال الحرارة"
+                        for k,(_,_,t) in enumerate(_document_blocks(source[i-1]),1) if not _immutable(t)},
+                        "figures":{}} for i in scopes[-1]}}
             return SimpleNamespace(status="completed",output_text=json.dumps(payload,ensure_ascii=False),
                 steps=[SimpleNamespace(type="model_output")],usage={
                     "total_input_tokens":1000,"initial_input_tokens":1000,"total_cached_tokens":400,
@@ -140,18 +142,23 @@ with tempfile.TemporaryDirectory() as d:
                                  funcs["token_report"]],type_ignores=[]),"budget-smoke","exec"),ns)
     job={"id":"budget","mode":"translate","pages":(2,[]),"dir":d}
     for scope in (None,(2,)):
+        scopes.append(scope or (1,2))
         raw=ns["model_request"](job,data,"translate",2,repair_pages=scope)
         call=args[-1]
         assert call["generation_config"]=={"max_output_tokens":65536,"thinking_level":"medium"}
         assert base64.b64decode(call["input"][0]["data"])==data
         schema=call["response_format"]["schema"]
-        ps=schema["properties"]["pages"]
-        assert ps["required"]==[str(i) for i in (scope or (1,2))] and ps["additionalProperties"] is False
-        for i in (scope or (1,2)):
-            node=ps["properties"][str(i)]["properties"]["text"]
-            expected=[str(k) for k,(_,_,t) in enumerate(_document_blocks(source[i-1]),1) if not _immutable(t)]
-            assert node["required"]==expected and node["additionalProperties"] is False
+        assert schema==ns["document_response_schema"](source,(1,2))
+        assert schema==ns["document_response_schema"](source,(2,))
+        assert "maxItems" not in json.dumps(schema) and "minimum" not in json.dumps(schema)
+        node=schema["properties"]["pages"]["additionalProperties"]
+        assert node["required"]==["text","figures"] and node["additionalProperties"] is False
+        assert node["properties"]["text"]["additionalProperties"]=={"type":"string"}
+        assert "exact same page keys and paragraph keys" in call["input"][1]["text"]
         assert "ACADEMIC_HTML_COMPLETE" in raw
+    for i in range(18):
+        source.new_page().insert_text((72,120),f"Additional source page {i}")
+    assert ns["document_response_schema"](source)==schema
     source.close()
     # 2 x (600*1.50 + 400*.075 + 3000*7.50) / million.
     report=ns["token_report"](job)
@@ -168,3 +175,17 @@ with tempfile.TemporaryDirectory() as d:
 
 print("OFFLINE_SMOKE_PASS")
 
+
+# Regression: only fixed diagnostic codes are stored for HTTP 400.
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    ns={"json":json,"error_code":lambda e:400,"GeminiUnavailable":type("GeminiUnavailable",(Exception,),{}),
+        "QuotaWait":type("QuotaWait",(Exception,),{})}
+    exec(compile(ast.Module(body=[funcs["save_job_failure"]],type_ignores=[]),"diagnostic-smoke","exec"),ns)
+    j={"dir":d,"failure_phase":"gemini_translation"}
+    for message, expected in (("schema too complex; sentinel-private","SCHEMA_REJECTED"),
+                              ("invalid thinking_level; sentinel-private","GENERATION_CONFIG_REJECTED"),
+                              ("invalid argument; sentinel-private","INVALID_REQUEST")):
+        result=ns["save_job_failure"](j,ValueError(message))
+        assert result["provider_reason"]==expected
+        assert "sentinel-private" not in (d/"last-job-failure.json").read_text()
