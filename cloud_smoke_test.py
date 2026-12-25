@@ -1003,3 +1003,53 @@ j={"id":"normal-quote","mode":"translate","chat":1,"pages":(2,[1]),"speed":"stan
 asyncio.run(ns["offer"](b,j))
 assert "المجموع: 750 د.ع" in b.msg[-1][0] and b.msg[-1][1]["reply_markup"][0][0][1]=="convert"
 print("SLIDE_ONLY_OFFER_PASS")
+
+# A redundant same-style run must not replace or truncate the full Arabic
+# paragraph, and a conflicting real emphasis must still require correction.
+from slide_bilingual import _text_story, _compact
+from collections import Counter
+row={"arabic":"أنواع الغضاريف الثلاثة","color":"#222222","bold":True,"align":"center","_slide_block_index":2,
+     "runs":[{"arabic":"أنواع الغضاريف","color":"#222222","bold":True}]}
+with pdf.open() as test:
+    p=test.new_page(width=500,height=80)
+    spare,_=p.insert_htmlbox(p.rect,_text_story(row,22,pdf.Archive()))
+    assert spare>=0 and Counter(_compact(p.get_text()))==Counter(_compact(row["arabic"]))
+    contrasting={**row,"runs":[{**row["runs"][0],"color":"#ff0000"}]}
+    try:_text_story(contrasting,22,pdf.Archive())
+    except ValueError as e:assert str(e)=="slide_style_missing_b2"
+    else:raise AssertionError("mixed emphasis discarded")
+# Re-measure conflicting OCR boxes using independent, complete lexical
+# matches; a genuinely overlapping reading remains rejected.
+import slide_geometry as geo
+import numpy as np
+old_raster=geo.raster_words
+try:
+    with pdf.open() as demo:
+        page=demo.new_page(width=300,height=200)
+        rows=[(pdf.Rect(40,10,260,60),{"original":"Large title"}),
+              (pdf.Rect(100,45,160,75),{"original":"Small label"})]
+        overlap=[(pdf.Rect(40,10,260,60),rows[0][1],[pdf.Rect(40,10,260,60)]),
+                 (pdf.Rect(100,45,160,75),rows[1][1],[pdf.Rect(100,45,160,75)])]
+        geo.raster_words=lambda image,rect,psm=6:[("large",pdf.Rect(45,13,110,31),(1,1),96),("title",pdf.Rect(120,13,185,31),(1,1),96)]
+        refined=geo._refine_overlapping_regions(page,rows,overlap,np.full((400,600,3),255,np.uint8))
+        assert refined[0][0].y1==31 and (refined[0][0]&refined[1][0]).is_empty
+finally:geo.raster_words=old_raster
+print("SLIDE_STYLE_AND_CONFLICT_RECOVERY_PASS")
+
+# Small two-line callout next to repeated words: global OCR may miss the
+# first line, but an independently reread narrow crop can restore it.
+from PIL import Image as PILImage, ImageDraw, ImageFont
+with pdf.open() as sample:
+    page=sample.new_page(width=400,height=240)
+    canvas=PILImage.new("RGB",(800,480),(248,220,232))
+    pen=ImageDraw.Draw(canvas)
+    face=ImageFont.truetype("DejaVuSans.ttf",27)
+    pen.text((192,180),"Marrow",font=face,fill=(12,12,12))
+    pen.text((198,214),"spaces",font=face,fill=(12,12,12))
+    pen.text((450,180),"Irregular marrow spaces",font=face,fill=(12,12,12))
+    pixels=np.array(canvas)
+    hint=pdf.Rect(93,88,166,125)
+    global_words=[("spaces",pdf.Rect(96,105,154,122),(1,1),74)]
+    found,_=geo.locate(page,[(hint,{"original":"Marrow spaces"})],global_words,pixels)
+    assert found[0][0].y0<104 and found[0][0].y1>115
+print("SLIDE_SMALL_MULTILINE_RECOVERY_PASS")
