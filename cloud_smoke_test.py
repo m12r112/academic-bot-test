@@ -189,3 +189,40 @@ with tempfile.TemporaryDirectory() as d:
         result=ns["save_job_failure"](j,ValueError(message))
         assert result["provider_reason"]==expected
         assert "sentinel-private" not in (d/"last-job-failure.json").read_text()
+
+# Figure-only pages: running headers are not translatable body prose.
+from pdf_preservation import _check_sections, _render_figure_only, document_reply_html, _parts
+from html_translation import source_figures
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    with pdf.open() as doc, pdf.open() as picture, pdf.open() as rendered:
+        art=picture.new_page(width=350,height=420)
+        art.insert_text((30,70),"Scientific diagram label",fontsize=18)
+        png=art.get_pixmap().tobytes("png")
+        for i in range(3):
+            p=doc.new_page(width=595,height=842)
+            p.insert_text((72,36),"University running header - not body",fontsize=10)
+            if i==1:
+                p.insert_image(pdf.Rect(100,150,450,570),stream=png)
+            else:
+                p.insert_text((72,250),"Heat transfer" if i==0 else "Thermal equilibrium",fontsize=18)
+        assert _document_blocks(doc[1])==[]
+        assert len(source_figures(doc)[2])==1
+        payload={"pages":{str(i+1):{"text":{str(k):"انتقال الحرارة"
+                 for k,(_,_,t) in enumerate(_document_blocks(p),1) if not _immutable(t)},
+                 "figures":{}} for i,p in enumerate(doc)}}
+        def parts():
+            return _parts(document_reply_html(json.dumps(payload,ensure_ascii=False),doc),3)[0]
+        assert _check_sections(parts(),doc)==(2,)
+        payload["pages"]["2"]["figures"]={"1":[{"text":"تسمية الرسم العلمي","box":[80,100,850,200]}]}
+        sections=parts()
+        assert _check_sections(sections,doc)==()
+        assert _render_figure_only(rendered,doc,doc[1],doc[1],sections[1],pdf.Archive(),source_figures(doc)[2])
+        assert "University running header" in rendered[0].get_text()
+        assert len(rendered[0].get_images())>=1
+        payload["pages"]["2"]["figures"]={"1":[{"text":"untranslated","box":[80,100,850,200]}]}
+        assert _check_sections(parts(),doc)==(2,)
+        payload["pages"]["2"]["figures"]={"1":[]}
+        assert _check_sections(parts(),doc)==()
+        payload["pages"]["2"]["figures"]={"2":[]}
+        assert _check_sections(parts(),doc)==(2,)
