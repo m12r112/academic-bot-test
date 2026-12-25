@@ -395,3 +395,61 @@ with tempfile.TemporaryDirectory() as d:
     with pdf.open(d/"prepared.pdf") as clean:
         assert len(clean)==2 and clean[0].get_text()=="Ordinary digital page\n"
 print("MIXED_OCR_REGRESSION_PASS")
+
+
+# A failed OCR layout must never discard the other returned pages or make a
+# second full request. The actual glyphs, rather than generous cells, matter.
+from ocr_rebuild import MixedOCRCheck, check_code
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    source=d/"original.pdf"
+    with pdf.open() as doc:
+        for _ in range(3):
+            p=doc.new_page(width=960,height=540)
+            p.insert_text((50,50),"Synthetic image source")
+        doc.save(source)
+    def block(text,box,html=None):
+        return {"text":text,"html":html or text,"box":box,"font_size":26,
+                "color":"#000000","inside_visual":False}
+    good={"page":2,"lines":[block("Alpha",[40,40,500,160]),
+                            block("Beta",[360,40,900,160])],"visuals":[]}
+    broken={"page":3,"lines":[block("Membrane",[40,40,500,160],"Wrong text")],"visuals":[]}
+    fixed={"page":3,"lines":[block("Membrane",[40,40,500,160],"<b>Membrane</b>")],"visuals":[]}
+    job={"id":"repair","mode":"translate","pages":(3,[1,2]),"dir":d,"file":source}
+    attempts=[]
+    def fake_ocr(j,original,indices):
+        attempts.append((tuple(indices),dict(j.get("ocr_repair_codes",{}))))
+        if indices==[1,2]:
+            return {1:good,2:broken}
+        assert indices==[2]
+        assert j["ocr_repair_codes"]=={3:"OCR_TEXT_HTML_MISMATCH"}
+        # Simulate a failed correction once, then a correct targeted retry.
+        return {2:broken if len(attempts)==2 else fixed}
+    ns={"pdf":pdf,"json":json,"fetch_ocr_pages":fake_ocr}
+    exec(compile(ast.Module(body=[funcs["perform_ocr"]],type_ignores=[]),"ocr-repair-smoke","exec"),ns)
+    try:
+        list(ns["perform_ocr"](job,[1,2]))
+    except MixedOCRCheck as exc:
+        assert exc.failures=={3:"OCR_TEXT_HTML_MISMATCH"}
+    else:
+        raise AssertionError("a failed page must not be sent")
+    assert (d/"ocr-rendered-v2-2.pdf").is_file()
+    assert (d/"ocr-translation-rebuild-v1-3.json").is_file()
+    assert not (d/"prepared.pdf").exists()
+    assert attempts==[((1,2),{}),((2,),{3:"OCR_TEXT_HTML_MISMATCH"})]
+    assert list(ns["perform_ocr"](job,[1,2]))==[2,3]
+    assert attempts[-1]==((2,),{3:"OCR_TEXT_HTML_MISMATCH"}) and len(attempts)==3
+    with pdf.open(d/"prepared.pdf") as clean:
+        assert len(clean)==3 and "Alpha" in clean[1].get_text() and "Beta" in clean[1].get_text()
+        assert "Membrane" in clean[2].get_text()
+    # The previous perfectly valid OCR reply was reused, never charged again.
+    assert check_code(ValueError("untrusted raw content"))=="OCR_INVALID_DATA"
+    with pdf.open(source) as original,pdf.open() as review,pdf.open() as clean:
+        try:
+            build_page(original,review,clean,{"index":1,"lines":[block("Alpha",[40,40,500,160]),
+                 block("Conflicting",[40,40,500,160])],"visuals":[]},mixed=True)
+        except ValueError as exc:
+            assert check_code(exc)=="OCR_TEXT_OVERLAP"
+        else:
+            raise AssertionError("real overlapping glyphs must be rejected")
+print("OCR_TARGETED_REPAIR_PASS")
