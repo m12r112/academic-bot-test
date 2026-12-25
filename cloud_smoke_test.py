@@ -886,6 +886,34 @@ with pdf.open() as hidden:
     try:_safe_erase_rect(p,pdf.Rect(10,10,50,35),[pdf.Rect(10,25,50,34)])
     except ValueError as e:assert str(e)=="slide_box_overlap"
     else:raise AssertionError("actual source overlap accepted")
+# Source-ID guided native text uses exact source style, even when Gemini
+# sends an unusable color or its full Arabic paragraph differs from the
+# individually translated, complete source style fragments.
+from slide_bilingual import native_plan,_normalize_color
+assert _normalize_color("RGB(255, 0, 0)")=="#ff0000"
+assert _normalize_color(" black ")=="#000000"
+assert _normalize_color("FF0000")=="#ff0000"
+assert _normalize_color("#f00")=="#ff0000"
+assert _normalize_color("unknown-color") is None
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    with pdf.open() as src:
+        p=src.new_page(width=960,height=540)
+        p.insert_text((50,100),"First ",fontsize=30)
+        p.insert_text((120,100),"red text",fontsize=30,color=(1,0,0),fontname="hebo")
+        p.insert_text((50,200),"Second statement",fontsize=30)
+        plan=native_plan(p)
+        assert len(plan)==2 and len(plan[0]["fragments"])==2
+        src.save(d/"native.pdf")
+    rows=[{"source_id":1,"original":"approximate model transcription","arabic":"نص مترجم", "box":[0,0,1,1],"color":"unknown","font_size":30,"align":"right",
+           "runs":[{"style_id":1,"original":"First","arabic":"أول ","color":"black"},
+                   {"style_id":2,"original":"red text","arabic":"نص أحمر","color":"black"}]},
+          {"source_id":2,"original":"Second","arabic":"العبارة الثانية","box":[0,0,1,1],"color":"unknown","font_size":30}]
+    render_slide_pairs(d/"native.pdf",d/"native-out.pdf",{1:{"page":1,"blocks":rows}})
+    with pdf.open(d/"native-out.pdf") as out:
+        spans=[sp for b in out[1].get_text("dict")["blocks"] for l in b.get("lines",[]) for sp in l["spans"]]
+        assert any(sp["color"]==0xff0000 and sp["flags"]&16 for sp in spans)
+        assert "First" not in out[1].get_text()
 print("SLIDE_PAIR_RENDER_PASS")
 
 # Exercise offer and translation dispatch without importing the bot or any
