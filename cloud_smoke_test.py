@@ -226,3 +226,50 @@ with tempfile.TemporaryDirectory() as d:
         assert _check_sections(parts(),doc)==()
         payload["pages"]["2"]["figures"]={"2":[]}
         assert _check_sections(parts(),doc)==(2,)
+
+# Paragraph/list and same-line rendering contract; no real model calls.
+from pdf_preservation import _sentence_ends, _document_layout, _inline_box, _with_list_marker, _check_sections, render_preserved_translation
+from html_translation import _localized_crop
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    with pdf.open() as source:
+        page=source.new_page(width=800,height=800)
+        page.insert_text((60,80),"Title",fontname="hebo",fontsize=14)
+        page.insert_text((60,110),"First. Second. Third. Fourth. Fifth. Sixth. Seventh. Eighth.",fontsize=12)
+        page.insert_text((60,140),"1. First numbered item",fontsize=12)
+        page.insert_text((76,154),"continued on a new physical line.",fontsize=12)
+        page.insert_text((60,168),"2. Second numbered item",fontsize=12)
+        page.insert_text((60,194),"-Apply reagent.",fontsize=12)
+        page.insert_text((60,220),"- Rinse with water.",fontsize=12)
+        page.insert_text((60,246),". Do not omit content.",fontsize=12)
+        _,bands,blocks=_document_layout(page)
+        texts=[t for _,_,t in blocks]
+        assert texts==["Title","First. Second. Third. Fourth. Fifth. Sixth.",
+                        "Seventh. Eighth.","1. First numbered item continued on a new physical line.",
+                        "2. Second numbered item","-Apply reagent.","- Rinse with water.",". Do not omit content."],texts
+        assert all(len(_sentence_ends(t))<=6 for t in texts)
+        assert len(_sentence_ends("Use 1.5 mL. Dr. Smith measured it."))==2
+        assert _inline_box(page,bands[0][0],780,"<p>عنوان</p>",pdf.Archive()) is not None
+        assert _inline_box(page,bands[0][0],250,"<p>"+("ترجمة طويلة "*35)+"</p>",pdf.Archive()) is None
+        assert _with_list_marker("<p>- غسل</p>","-Apply reagent.").count("-")==1
+        payload={"pages":{"1":{"text":{str(i):"ترجمة اختبارية للنص الأصلي بدون تغيير" for i in range(1,len(blocks)+1)},"figures":{}}}}
+        raw=document_reply_html(json.dumps(payload,ensure_ascii=False),source)
+        sections,_=_parts(raw,1)
+        assert _check_sections(sections,source)==()
+        source.save(d/"source.pdf")
+    render_preserved_translation(raw,d/"source.pdf",d/"translated.pdf",1,strict_pairs=True)
+    with pdf.open(d/"translated.pdf") as out:
+        assert len(out)>=1 and all(p.get_text().strip() for p in out)
+
+# Crowded figure: a failed inline label must not discard successfully placed
+# labels or replace the diagram with an unanchored bottom list.
+with pdf.open() as doc:
+    page=doc.new_page(width=400,height=300)
+    # Alternating stripes rule out painting over an occupied region.
+    for x in range(0,400,8):
+        page.draw_rect(pdf.Rect(x,0,x+4,300),fill=(.1,.2,.3),color=None)
+    pix=page.get_pixmap(alpha=False)
+    labels=[{"text":"التسمية الأولى","box":[100,100,350,200]},
+            {"text":"التسمية الثانية","box":[600,650,850,750]}]
+    translated=pdf.Pixmap(_localized_crop(pix,json.dumps(labels,ensure_ascii=False)))
+    assert translated.width>pix.width and translated.height>=pix.height
