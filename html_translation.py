@@ -293,10 +293,25 @@ def _candidate_targets(original, pixels, hint=None):
         # left
         pdf.Rect(original.x0-pad-side_w,original.y0,original.x0-pad,original.y0+bh),
     )
+    seen=set()
     for raw in specs:
-        cand=raw&bounds
-        if cand.width>=12 and cand.height>=7 and cand.get_area()<=.22*w*h:
-            yield cand
+        horizontal=raw.y0>=original.y1 or raw.y1<=original.y0
+        for factor in (1.0,.75,.5,1.35,1.65):
+            for offset in (0,-.2,.2):
+                trial=pdf.Rect(raw)
+                if horizontal:
+                    width=raw.width*factor
+                    trial.x0=raw.x0+(raw.width-width)*.5+offset*original.width
+                    trial.x1=trial.x0+width
+                else:
+                    height=raw.height*factor
+                    trial.y0=raw.y0+(raw.height-height)*.5+offset*original.height
+                    trial.y1=trial.y0+height
+                cand=trial&bounds
+                key=tuple(round(x,1) for x in cand)
+                if key not in seen and cand.width>=12 and cand.height>=7 and cand.get_area()<=.22*w*h:
+                    seen.add(key)
+                    yield cand
 
 
 def _localized_crop(pixels, raw):
@@ -309,6 +324,7 @@ def _localized_crop(pixels, raw):
         p.insert_image(p.rect,pixmap=pixels)
         originals=[_figure_box(label["box"],pixels) for label in labels]
         occupied=list(originals)
+        unresolved=[]
         for label,original in zip(labels,originals):
             text=label["text"]
             if not isinstance(text,str) or len(text)>220 or not re.search(r"[\u0621-\u064a]",text):
@@ -339,8 +355,51 @@ def _localized_crop(pixels, raw):
                     placed=True
                     break
             if not placed:
-                raise ValueError("localized label cannot fit on any side")
-        return p.get_pixmap(alpha=False).tobytes("png")
+                unresolved.append((original,text))
+        if not unresolved:
+            return p.get_pixmap(alpha=False).tobytes("png")
+        # Preserve successful placements. For crowded labels, use individual
+        # side callouts linked to their own source labels, not one bottom list.
+        w,h=pixels.width,pixels.height
+        left=[v for v in unresolved if (v[0].x0+v[0].x1)/2<=w/2]
+        right=[v for v in unresolved if v not in left]
+        gutter=max(120,w*.30)
+        available=gutter-20
+        def measure(entries):
+            measured=[]
+            for r,text in sorted(entries,key=lambda v:(v[0].y0+v[0].y1)/2):
+                size=max(7,min(26,r.height*.62))
+                html='<div dir="rtl">'+escape(text)+"</div>"
+                css=f"div {{margin:0;color:#111;font-size:{size}pt;line-height:1.05}}"
+                more,filled=pdf.Story(html,user_css=css).place(pdf.Rect(0,0,available,2000))
+                if more:
+                    raise ValueError("individual side label cannot fit")
+                measured.append((r,html,css,max(18,filled[3]+6)))
+            return measured
+        left,right=measure(left),measure(right)
+        H=max(h,24+max(sum(v[3]+4 for v in lane) for lane in (left,right)))
+        top=(H-h)/2
+        with pdf.open() as expanded:
+            q=expanded.new_page(width=w+2*gutter,height=H)
+            q.show_pdf_page(pdf.Rect(gutter,top,gutter+w,top+h),panel,0)
+            for entries,is_left in ((left,True),(right,False)):
+                end=12
+                remaining=sum(v[3]+4 for v in entries)
+                for r,html,css,depth in entries:
+                    center=top+(r.y0+r.y1)/2
+                    y=max(end,min(center-depth/2,H-12-remaining))
+                    remaining-=depth+4
+                    end=y+depth+4
+                    x0=8 if is_left else gutter+w+12
+                    box=pdf.Rect(x0,y,x0+available,y+depth)
+                    spare,_=q.insert_htmlbox(box,html,css=css,scale_low=1)
+                    if spare<0:
+                        raise ValueError("individual side label cannot fit")
+                    origin=pdf.Point(box.x1 if is_left else box.x0,(box.y0+box.y1)/2)
+                    anchor=pdf.Point(gutter+(r.x0 if is_left else r.x1),top+(r.y0+r.y1)/2)
+                    q.draw_line(origin,anchor,color=(.22,.32,.44),width=.75,stroke_opacity=.65)
+                    q.draw_circle(anchor,1.5,color=(.22,.32,.44),fill=(.22,.32,.44),width=.3)
+            return q.get_pixmap(alpha=False).tobytes("png")
 
 
 def slide_originals(source):
@@ -482,15 +541,9 @@ def _part_html(part, source, page_index, archive, registered, figures=None):
             try:
                 png=_localized_crop(pixels,labels) if labels is not None else pixels.tobytes("png")
             except (ValueError,TypeError,RuntimeError,KeyError,IndexError):
-                names=_label_list(labels)
-                if not names:
-                    raise PilotFailure("image_missing") from None
-                # Preserve the graphic and readable translations without painting over it.
-                notes='<p dir="rtl" style="font-size:8pt">ترجمة تسميات الرسم: '+escape("؛ ".join(names))+"</p>"
-                ref=base
-                if base in seen_original:
-                    return notes
-                png=pixels.tobytes("png")
+                # An unanchored list is not an acceptable translation of a diagram.
+                # The existing targeted correction path can request valid label bounds.
+                raise PilotFailure("image_missing") from None
             if ref not in registered:
                 archive.add((png,ref+".png"))
                 registered.add(ref)
