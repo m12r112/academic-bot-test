@@ -744,6 +744,7 @@ def perform_slide_translation(j):
         data=json.loads(cache.read_text(encoding="utf-8"))
         return data if data.get("fingerprint")==fingerprint else None
     state=cached_state()
+    fresh=state is None
     if state is None:
         j["failure_phase"]="gemini_translation"
         raw=model_request(j,contents,"translate",count)
@@ -784,14 +785,39 @@ def perform_slide_translation(j):
                 pages[p]=fixed[p]
     temporary=destination.with_stem(destination.stem+"-next")
     j["failure_phase"]="pdf_render"
-    try:
-        render_slide_pairs(source,temporary,pages)
-    except SlideCopyCheck as error:
+    def save_failed(error):
         staged=failures.with_suffix(".next")
         staged.write_text(json.dumps({"fingerprint":fingerprint,"pages":error.slide_failures}),encoding="ascii")
         staged.replace(failures)
         temporary.unlink(missing_ok=True)
-        raise
+    try:
+        render_slide_pairs(source,temporary,pages)
+    except SlideCopyCheck as first:
+        save_failed(first)
+        scope=tuple(sorted(p for p,c in first.slide_failures.items() if c.startswith(
+            ("slide_mask_uncertain","slide_residual_english","slide_geometry_missing","slide_box_overlap","slide_source_box"))))
+        if not fresh or not scope:raise
+        # Only one automatic repair, only for failed slides. If Google
+        # cannot fix them, the original rejection and cached result remain.
+        j["failure_phase"]="gemini_translation"
+        j["slide_repair_codes"]=first.slide_failures
+        try:
+            raw=model_request(j,contents,"translate",count,repair_pages=scope)
+        finally:
+            j.pop("slide_repair_codes",None)
+        state["repairs"].append({"scope":scope,"raw":raw})
+        staged=cache.with_suffix(".next")
+        staged.write_text(json.dumps(state,ensure_ascii=False),encoding="utf-8")
+        staged.replace(cache)
+        try:fixed=parse_slide_reply(raw,count)
+        except (ValueError,TypeError):fixed={}
+        pages.update({p:row for p,row in fixed.items() if p in scope})
+        j["failure_phase"]="pdf_render"
+        try:
+            render_slide_pairs(source,temporary,pages)
+        except SlideCopyCheck as error:
+            save_failed(error)
+            raise
     temporary.replace(destination)
     failures.unlink(missing_ok=True)
     yield count
