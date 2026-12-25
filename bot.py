@@ -235,25 +235,19 @@ def model_result(answer, output_limit):
 
 
 def document_response_schema(source, pages=None):
-    # Use precisely the source IDs already used by the renderer. No layout changes.
-    from pdf_preservation import _document_blocks, _immutable
-    from html_translation import source_figures
+    # Fixed grammar: page/paragraph/image IDs are in the prompt and checked locally.
+    # Enumerating every ID and multiplying bounded label arrays can exceed Google's
+    # structured-output grammar limits (HTTP 400), especially on large documents.
     def obj(properties, required=()):
         return {"type":"object","properties":properties,"required":list(required),
                 "additionalProperties":False}
-    box={"type":"array","items":{"type":"integer","minimum":0,"maximum":1000},
-         "minItems":4,"maxItems":4}
+    def mapping(value):
+        return {"type":"object","additionalProperties":value}
+    box={"type":"array","items":{"type":"integer"}}
     label=obj({"text":{"type":"string"},"box":box,"target":box},("text","box"))
-    figures=source_figures(source)
-    mapped={}
-    for i in (pages or range(1,len(source)+1)):
-        reading={str(k):{"type":"string"} for k,(_,_,t) in
-                 enumerate(_document_blocks(source[i-1]),1) if not _immutable(t)}
-        art={str(k):{"type":"array","items":label,"maxItems":40}
-             for k in range(1,len(figures.get(i,()))+1)}
-        mapped[str(i)]=obj({"text":obj(reading,reading),
-                            "figures":obj(art)},("text","figures"))
-    return obj({"pages":obj(mapped,mapped)},("pages",))
+    page=obj({"text":mapping({"type":"string"}),
+              "figures":mapping({"type":"array","items":label})},("text","figures"))
+    return obj({"pages":mapping(page)},("pages",))
 
 
 def model_request(j, contents, mode, count, source_page=None, *, ocr_pages=None, repair_pages=None):
@@ -273,7 +267,9 @@ def model_request(j, contents, mode, count, source_page=None, *, ocr_pages=None,
             if document_json and model=="gemini-helium":
                 response_options={"response_format":{"type":"text","mime_type":"application/json",
                                   "schema":document_response_schema(source,repair_pages)}}
-                instruction += "\nReturn the JSON once, then stop. No repeated text, extra keys, or commentary."
+                instruction += ("\nReturn the JSON once, then stop. No repeated text, extra keys, or commentary. "
+                                "Each image has at most 40 label records; each box and optional target "
+                                "has exactly four integers between 0 and 1000.")
         if repair_pages is not None and not document_json:
             requested=", ".join(map(str,repair_pages))
             instruction += ("\nThis is an output-validation repair. Return only the source page sections "
@@ -692,6 +688,16 @@ def save_job_failure(j, error):
     elif isinstance(error,QuotaWait) and error.reason in {"google_daily","google_busy"}:
         status=429
     payload={"phase":phase,"error_types":types,"http":status}
+    if status==400 and phase in ("gemini_translation","ocr"):
+        # Classify the provider's message into fixed codes only; never persist raw text.
+        message=str(error).lower()
+        if any(word in message for word in ("schema", "response_format", "responseformat", "grammar")):
+            payload["provider_reason"]="SCHEMA_REJECTED"
+        elif any(word in message for word in ("thinking_level", "thinkinglevel", "max_output_tokens", "maxoutputtokens")):
+            payload["provider_reason"]="GENERATION_CONFIG_REJECTED"
+        else:
+            payload["provider_reason"]="INVALID_REQUEST"
+
     if phase in ("gemini_translation","ocr") and j.get("model_result"):
         payload["model_result"]=j["model_result"]
     try:
@@ -915,7 +921,7 @@ async def process(bot, j, kind, suffix=None, single=None):
         else:
             safe_type=(diagnostic["error_types"][0] if diagnostic["error_types"] else "other")
             safe_phase=diagnostic["phase"]
-            safe_reason=("MODEL_INCOMPLETE" if str(error)=="model response was not complete" else safe_type)
+            safe_reason=("MODEL_INCOMPLETE" if str(error)=="model response was not complete" else diagnostic.get("provider_reason",safe_type))
             notice=f"الطلب ما اكتمل{detail}. الملف محفوظ؛ جرّب من زر إعادة المحاولة.\nرمز التشخيص: {safe_phase} / {safe_reason}"
         if not is_ocr and ((j["dir"]/"translation-model-response.json").is_file()
                            or (j["dir"]/"translation-partial.json").is_file()):
