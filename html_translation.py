@@ -3,7 +3,7 @@ from collections import Counter
 import hashlib
 import json
 from html import escape, unescape
-from math import ceil
+from math import ceil, hypot
 from io import BytesIO
 import re
 from unicodedata import normalize
@@ -314,6 +314,27 @@ def _candidate_targets(original, pixels, hint=None):
                     yield cand
 
 
+def _draw_label_arrow(page,origin,anchor):
+    """High-contrast pointer legible after the annotated figure is scaled."""
+    dx,dy=anchor.x-origin.x,anchor.y-origin.y
+    length=hypot(dx,dy)
+    if length<1:
+        return
+    # Scale the stroke to the image, with a restrained minimum for mobile/PDF.
+    stroke=max(2.6,min(5.0,min(page.rect.width,page.rect.height)*.005))
+    head=min(length*.45,max(8.0,stroke*3.4))
+    ux,uy=dx/length,dy/length
+    base=pdf.Point(anchor.x-head*ux,anchor.y-head*uy)
+    wing=head*.48
+    left=pdf.Point(base.x-wing*uy,base.y+wing*ux)
+    right=pdf.Point(base.x+wing*uy,base.y-wing*ux)
+    color=(.78,.045,.12)
+    # White halo keeps the red pointer readable on dark or colorful diagrams.
+    for ink,width in (((1,1,1),stroke+2.0),(color,stroke)):
+        page.draw_line(origin,anchor,color=ink,width=width,lineCap=1)
+        page.draw_polyline([left,anchor,right],color=ink,width=width,lineCap=1,lineJoin=1)
+
+
 def _localized_crop(pixels, raw):
     """Add smaller Arabic to empty space on any of the 4 sides around each label."""
     labels=json.loads(raw)
@@ -397,8 +418,7 @@ def _localized_crop(pixels, raw):
                         raise ValueError("individual side label cannot fit")
                     origin=pdf.Point(box.x1 if is_left else box.x0,(box.y0+box.y1)/2)
                     anchor=pdf.Point(gutter+(r.x0 if is_left else r.x1),top+(r.y0+r.y1)/2)
-                    q.draw_line(origin,anchor,color=(.22,.32,.44),width=.75,stroke_opacity=.65)
-                    q.draw_circle(anchor,1.5,color=(.22,.32,.44),fill=(.22,.32,.44),width=.3)
+                    _draw_label_arrow(q,origin,anchor)
             return q.get_pixmap(alpha=False).tobytes("png")
 
 
