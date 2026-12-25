@@ -259,6 +259,7 @@ def locate(page, rows, detected, image=None):
     order=sorted(range(len(rows)),key=lambda i: -sum(len(t) for t in words(rows[i][1]["original"])))
     owners=_token_owners(rows,detected,w,h)
     matches={}
+    complete_owners=set()
     for i in order:
         hint,b=rows[i]; expected=words(b["original"])
         if not expected:
@@ -270,14 +271,16 @@ def locate(page, rows, detected, image=None):
         # owned by another phrase's hint box.
         blocked=set(used)
         for k,o in owners.items():
-            if o!=i:blocked.add(k)
+            # A fully matched owner cannot need its unused duplicate tokens.
+            # Actual assigned tokens stay in `used`; incomplete owners keep their reservation.
+            if o!=i and o not in complete_owners:blocked.add(k)
         # Prefer tight proximity first so repeated words (e.g. callout vs list)
         # stay spatially coherent inside their own phrase.
         found,weight=_match_phrase(hint,expected,detected,blocked,w,h,w*.075,h*.075)
         if weight<target_weight*.95:
             reserved=set(blocked)
             for j,(ohint,ob) in enumerate(rows):
-                if j==i:continue
+                if j==i or j in complete_owners:continue
                 oexp=words(ob["original"])
                 if not oexp:continue
                 for k,(val,r,_,_) in enumerate(detected):
@@ -310,6 +313,7 @@ def locate(page, rows, detected, image=None):
                     _mark_covered_tokens(used,detected,newregions,expected)
                     matches[i]=(found,newregions)
                     continue
+        complete_global=len(found)==len(expected) and weight>=target_weight*.95
         if found and image is not None and not b.get("keep"):
             for k,(value,r,group,conf) in enumerate(detected):
                 if k in used or value not in (":",";"):continue
@@ -322,6 +326,8 @@ def locate(page, rows, detected, image=None):
             raise ValueError(f"slide_geometry_missing_b{i+1}")
         used.update(found)
         matches[i]=found
+        if complete_global:
+            complete_owners.add(i)
     for i,(hint,b) in enumerate(rows):
         found=matches[i]
         if isinstance(found,tuple):
