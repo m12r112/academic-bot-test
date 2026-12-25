@@ -101,4 +101,70 @@ with tempfile.TemporaryDirectory() as d:
     assert calls==[None,(2,),(2,)],calls
     assert (d/"translation-html.pdf").is_file()
 
+# Regression: isolate provider budget and schema; no network or actual credentials.
+from types import SimpleNamespace
+import base64, time
+from token_usage import LEGACY_FIELDS
+from pdf_preservation import _document_blocks, _immutable
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    source=pdf.open()
+    for label in ("Heat transfer","Thermal equilibrium"):
+        source.new_page().insert_text((72,120),label,fontsize=18)
+    data=source.tobytes()
+    args=[]
+    class MockClient:
+        def __init__(self, **kwargs):
+            self.interactions=SimpleNamespace(create=self.create)
+        def create(self, **kwargs):
+            args.append(kwargs)
+            keys=kwargs["response_format"]["schema"]["properties"]["pages"]["properties"]
+            payload={"pages":{i:{"text":{k:"انتقال الحرارة" for k in v["properties"]["text"]["required"]},
+                                 "figures":{}} for i,v in keys.items()}}
+            return SimpleNamespace(status="completed",output_text=json.dumps(payload,ensure_ascii=False),
+                steps=[SimpleNamespace(type="model_output")],usage={
+                    "total_input_tokens":1000,"initial_input_tokens":1000,"total_cached_tokens":400,
+                    "total_output_tokens":2000,"total_thought_tokens":1000,"total_tokens":4000,
+                    "input_tokens_by_modality":[{"modality":"text","tokens":500},{"modality":"image","tokens":500}]})
+        def close(self):
+            pass
+    local_genai=SimpleNamespace(Client=MockClient,types=SimpleNamespace(
+        HttpOptions=lambda **k:k,HttpRetryOptions=lambda **k:k))
+    ns={"ROOT":d,"DATA":d,"pdf":pdf,"json":json,"re":re,"base64":base64,"time":time,
+        "os":SimpleNamespace(environ={"GEMINI_TRANSLATION_MODEL":"gemini-helium","GEMINI_API_KEY":"synthetic"}),
+        "genai":local_genai,"reserve":lambda *a:None,"limits_file":lambda *a:(),
+        "call_with_service_retry":lambda fn:fn(),"register_429":lambda *a:None,
+        "record_usage":record_usage,"model_result":lambda a,b:{"status":a.status,"codes":[],"max_output_tokens":b}}
+    ns["csv"]=csv
+    exec(compile(ast.Module(body=[funcs["document_response_schema"], funcs["model_request"],
+                                 funcs["token_report"]],type_ignores=[]),"budget-smoke","exec"),ns)
+    job={"id":"budget","mode":"translate","pages":(2,[]),"dir":d}
+    for scope in (None,(2,)):
+        raw=ns["model_request"](job,data,"translate",2,repair_pages=scope)
+        call=args[-1]
+        assert call["generation_config"]=={"max_output_tokens":65536,"thinking_level":"medium"}
+        assert base64.b64decode(call["input"][0]["data"])==data
+        schema=call["response_format"]["schema"]
+        ps=schema["properties"]["pages"]
+        assert ps["required"]==[str(i) for i in (scope or (1,2))] and ps["additionalProperties"] is False
+        for i in (scope or (1,2)):
+            node=ps["properties"][str(i)]["properties"]["text"]
+            expected=[str(k) for k,(_,_,t) in enumerate(_document_blocks(source[i-1]),1) if not _immutable(t)]
+            assert node["required"]==expected and node["additionalProperties"] is False
+        assert "ACADEMIC_HTML_COMPLETE" in raw
+    source.close()
+    # 2 x (600*1.50 + 400*.075 + 3000*7.50) / million.
+    report=ns["token_report"](job)
+    assert "$0.04686" in report and "مخزّن: 800" in report and "مقاطع الإخراج: 2" in report
+    assert len(report)<1024, report
+    old=d/"legacy.csv"
+    with old.open("w",newline="",encoding="utf-8") as f:
+        w=csv.writer(f);w.writerow(LEGACY_FIELDS);w.writerow([""]*len(LEGACY_FIELDS))
+    record_usage(old,"new","translation","gemini-helium",1,
+                 {"total_input_tokens":1,"total_output_tokens":2,"total_thought_tokens":3,"total_tokens":6},1)
+    with old.open(newline="",encoding="utf-8") as f:
+        rows=list(csv.DictReader(f))
+    assert len(rows)==2 and rows[0]["cached_tokens"]=="" and rows[1]["total_tokens"]=="6"
+
 print("OFFLINE_SMOKE_PASS")
+
