@@ -1169,3 +1169,75 @@ with tempfile.TemporaryDirectory() as d:
         else:raise AssertionError("geometry failure accepted")
     finally:sb._render_arabic=old
 print("SLIDE_PRIVATE_GEOMETRY_DIAGNOSTIC_PASS")
+
+# Flat-card rescue never changes adjacent art, crosses neighboring regions,
+# or accepts a nonuniform/obstructed panel. Exercise real pixels and OCR.
+import slide_bilingual as sb
+from PIL import ImageDraw,ImageFont
+panel=Image.new("RGB",(640,300),(242,214,230))
+pen=ImageDraw.Draw(panel)
+font=ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",36)
+pen.text((100,100),"Marrow spaces",font=font,fill=(20,24,42))
+rect=pdf.Rect(*pen.textbbox((100,100),"Marrow spaces",font=font))
+image=np.array(panel)
+original=image.copy()
+sb._flat_card_cover(image,rect,pdf.Rect(0,0,640,300),"#14182a")
+assert np.array_equal(image,np.full_like(image,(242,214,230)))
+# Outside the measured padded card stays identical.
+assert np.array_equal(image[:90],original[:90])
+# A line or textured illustration crossing the text must not be painted.
+for kind in ("crossing","texture","neighbor"):
+    image=original.copy(); neighbors=[]
+    if kind=="crossing":image[125:128,80:410]=(20,24,42)
+    elif kind=="texture":
+        image[94:155,95:130]=(50,130,180)
+    else:neighbors=[pdf.Rect(rect.x0+1,rect.y0,rect.x0+20,rect.y1)]
+    before=image.copy()
+    try:sb._flat_card_cover(image,rect,pdf.Rect(0,0,640,300),"#14182a",neighbors)
+    except ValueError as e:assert str(e)=="slide_mask_uncertain"
+    else:raise AssertionError("unsafe card was erased: "+kind)
+    assert np.array_equal(before,image)
+# Actual fallback triggered by a mask error, with strict local pixels and
+# original word rectangles. No API; no alternative PDF page is added.
+with pdf.open() as doc:
+    page=doc.new_page(width=640,height=300)
+    old=sb.erase_text
+    attempts=[]
+    def uncertain(*args,**kwargs):
+        attempts.append(1)
+        raise ValueError("slide_mask_uncertain")
+    try:
+        sb.erase_text=uncertain
+        image=original.copy()
+        sb._erase_measured_region(image,page,rect,[],["#14182a"],{"runs":[]})
+        assert len(attempts)==2 and np.array_equal(image,np.full_like(image,(242,214,230)))
+    finally:sb.erase_text=old
+print("SLIDE_FLAT_CARD_SAFE_LOCAL_RESCUE_PASS")
+
+# Initial uncertain geometry triggers only one targeted automatic repair.
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d);src=d/"source.pdf"
+    with pdf.open() as doc:
+        for i in (1,2):doc.new_page(width=960,height=540).insert_text((150,100),"Hello slide",fontsize=24)
+        doc.save(src)
+    row={"original":"Hello slide","arabic":"مرحباً بالسلايد","box":[152,125,330,205],"color":"#000000","font_size":40}
+    payload={i:{"page":i,"blocks":[row]} for i in (1,2)}
+    calls=[]; old=sb._render_arabic
+    def unmaskable(page,out,data):
+        if page.number==1:raise ValueError("slide_mask_uncertain_b1")
+        return old(page,out,data)
+    def request(j,contents,mode,count,**kw):
+        calls.append(kw.get("repair_pages",()))
+        return json.dumps({"pages":[payload[2]] if kw else list(payload.values())},ensure_ascii=False)
+    try:
+        sb._render_arabic=unmaskable
+        ns={"pdf":pdf,"json":json,"hashlib":hashlib,"model_request":request}
+        exec(compile(ast.Module(body=[funcs["perform_slide_translation"]],type_ignores=[]),"slide-mask-auto-repair","exec"),ns)
+        job={"id":"safe","mode":"translate","slide_copy":True,"pages":(2,[]),"dir":d,"file":src}
+        try:list(ns["perform_slide_translation"](job))
+        except SlideCopyCheck as e:assert e.slide_failures=={2:"slide_mask_uncertain_b1"}
+        else:raise AssertionError("unmaskable slide must not be delivered")
+        assert calls==[(),(2,)] and not (d/"translation-html.pdf").exists()
+        assert (d/"slide-copy-response.json").exists()
+    finally:sb._render_arabic=old
+print("SLIDE_AUTOMATIC_SCOPED_REPAIR_NO_UNSAFE_OUTPUT_PASS")
