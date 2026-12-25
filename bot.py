@@ -727,10 +727,14 @@ def recover_translation_pages(raw, source, document_json):
 
 
 def perform_slide_translation(j):
-    from slide_bilingual import parse_slide_reply,render_slide_pairs,SlideCopyCheck
+    from slide_bilingual import (parse_slide_reply,render_slide_pairs,SlideCopyCheck,
+                                slide_mask_failure,slide_repairable)
     source=j["file"]
     destination=j["dir"]/"translation-html.pdf"
+    fallback_file=j["dir"]/"slide-fallback-pages.json"
     if destination.exists():
+        if fallback_file.exists():
+            j["slide_fallback_pages"]=json.loads(fallback_file.read_text(encoding="ascii"))
         yield j["pages"][0]
         return
     count=j["pages"][0]
@@ -738,62 +742,85 @@ def perform_slide_translation(j):
     fingerprint=hashlib.sha256(contents).hexdigest()
     cache=j["dir"]/"slide-copy-response.json"
     failures=j["dir"]/"slide-copy-failure.json"
-    def cached_state():
-        if not cache.exists():
-            return None
-        data=json.loads(cache.read_text(encoding="utf-8"))
-        return data if data.get("fingerprint")==fingerprint else None
-    state=cached_state()
-    if state is None:
-        j["failure_phase"]="gemini_translation"
-        raw=model_request(j,contents,"translate",count)
-        # Store the completed response before local parsing/rendering.
-        state={"fingerprint":fingerprint,"raw":raw,"repairs":[]}
+    def save_state():
         staged=cache.with_suffix(".next")
         staged.write_text(json.dumps(state,ensure_ascii=False),encoding="utf-8")
         staged.replace(cache)
-    else:
-        j["reused_translation_reply"]=True
-        if failures.exists():
-            previous=json.loads(failures.read_text(encoding="ascii"))
-            if previous.get("fingerprint")==fingerprint:
-                scope=tuple(sorted(int(p) for p in previous.get("pages",{}) if 1<=int(p)<=count))
-                if scope:
-                    j["failure_phase"]="gemini_translation"
-                    j["slide_repair_codes"]=previous.get("pages",{})
-                    try:
-                        raw=model_request(j,contents,"translate",count,repair_pages=scope)
-                    finally:
-                        j.pop("slide_repair_codes",None)
-                    j.pop("reused_translation_reply",None)
-                    state["repairs"].append({"scope":scope,"raw":raw})
-                    staged=cache.with_suffix(".next")
-                    staged.write_text(json.dumps(state,ensure_ascii=False),encoding="utf-8")
-                    staged.replace(cache)
-    try:
-        pages=parse_slide_reply(state["raw"],count)
-    except (ValueError,TypeError):
-        pages={}
-    for repair in state.get("repairs",[]):
+    def cached_state():
+        if not cache.exists():return None
+        data=json.loads(cache.read_text(encoding="utf-8"))
+        return data if data.get("fingerprint")==fingerprint else None
+    def parse(raw):
+        try:return parse_slide_reply(raw,count)
+        except (ValueError,TypeError):return {}
+    def repair(scope,codes):
+        j["failure_phase"]="gemini_translation"
+        j["slide_repair_codes"]=codes
         try:
-            fixed=parse_slide_reply(repair["raw"],count)
-        except (ValueError,TypeError):
-            fixed={}
-        for p in repair["scope"]:
-            if p in fixed:
-                pages[p]=fixed[p]
-    temporary=destination.with_stem(destination.stem+"-next")
-    j["failure_phase"]="pdf_render"
-    try:
-        render_slide_pairs(source,temporary,pages)
-    except SlideCopyCheck as error:
+            raw=model_request(j,contents,"translate",count,repair_pages=scope)
+        finally:
+            j.pop("slide_repair_codes",None)
+        j.pop("reused_translation_reply",None)
+        state["repairs"].append({"scope":scope,"raw":raw})
+        save_state()
+        return {p:row for p,row in parse(raw).items() if p in scope}
+    def save_failures(error):
         staged=failures.with_suffix(".next")
         staged.write_text(json.dumps({"fingerprint":fingerprint,"pages":error.slide_failures}),encoding="ascii")
         staged.replace(failures)
         temporary.unlink(missing_ok=True)
-        raise
+    state=cached_state()
+    if state is None:
+        j["failure_phase"]="gemini_translation"
+        raw=model_request(j,contents,"translate",count)
+        state={"fingerprint":fingerprint,"raw":raw,"repairs":[]}
+        save_state()
+    else:
+        j["reused_translation_reply"]=True
+    pages=parse(state["raw"])
+    for entry in state.get("repairs",[]):
+        pages.update({p:row for p,row in parse(entry["raw"]).items() if p in entry["scope"]})
+    temporary=destination.with_stem(destination.stem+"-next")
+    j["failure_phase"]="pdf_render"
+    fallback_payloads={}
+    try:
+        fallback_used=render_slide_pairs(source,temporary,pages)
+    except SlideCopyCheck as first:
+        save_failures(first)
+        scope=tuple(sorted(p for p,c in first.slide_failures.items()
+                           if slide_repairable(c)))
+        # Only a new request gets a single automatic correction. An explicitly
+        # resumed order can repair failed pages, never resend successful ones.
+        if j.get("reused_translation_reply"):
+            scope=tuple(sorted(first.slide_failures))
+        if not scope:raise
+        fallback_payloads={p:pages[p] for p,c in first.slide_failures.items()
+                           if slide_mask_failure(c) and p in pages}
+        provider_error=None
+        try:
+            pages.update(repair(scope,first.slide_failures))
+        except Exception as error:
+            # A previously validated translation may still be deliverable in
+            # non-destructive form despite a failed remote correction.
+            provider_error=error
+            if not fallback_payloads:raise
+        j["failure_phase"]="pdf_render"
+        try:
+            fallback_used=render_slide_pairs(source,temporary,pages,
+                fallback_pages=scope,fallback_payloads=fallback_payloads)
+        except SlideCopyCheck as error:
+            save_failures(error)
+            if provider_error is not None:
+                j["failure_phase"]="gemini_translation"
+                raise provider_error
+            raise
+    # Persist the display notice before making the finished PDF visible.
+    staged=fallback_file.with_suffix(".next")
+    staged.write_text(json.dumps(fallback_used),encoding="ascii")
+    staged.replace(fallback_file)
     temporary.replace(destination)
     failures.unlink(missing_ok=True)
+    j["slide_fallback_pages"]=fallback_used
     yield count
 
 
@@ -1118,9 +1145,18 @@ async def process(bot, j, kind, suffix=None, single=None):
         review_rows = [[("وافق وكمّل PDF","pdf")], [("إعادة صفحة","redo"),("إلغاء","cancel")]]
         rows = review_rows if needs_review else []
         j["failure_phase"]="telegram_delivery"
-        await bot.send_document(j["chat"], file, filename="translation.pdf" if not is_ocr else "converted.pdf", caption=token_report(j), reply_markup=keyboard(rows+[[("الدعم لهذا الطلب","help")]],j))
+        caption=token_report(j)
+        fallback=j.get("slide_fallback_pages",[]) if not is_ocr else []
+        fallback_notice=("ملاحظة: تعذر إخفاء النص بأمان في السلايدات "+ "، ".join(map(str,fallback))+
+                         "؛ ترجمتها كاملة أسفل الأصل مع بقاء الرسم دون تغيير.") if fallback else ""
+        notice_separate=bool(fallback_notice and len(caption)+len(fallback_notice)+2>1024)
+        if fallback_notice and not notice_separate:caption=fallback_notice+"\n\n"+caption
+        await bot.send_document(j["chat"], file, filename="translation.pdf" if not is_ocr else "converted.pdf", caption=caption, reply_markup=keyboard(rows+[[("الدعم لهذا الطلب","help")]],j))
         persist(j, "بانتظار مراجعتك" if needs_review else "مكتمل")
         j["stage"] = "review" if needs_review else "done"
+        if notice_separate:
+            try:await bot.send_message(j["chat"],fallback_notice)
+            except TelegramError:pass
         try:
             if msg is not None:
                 await msg.edit_text("١٠٠٪ | الملف انرسل." + (" راجع الملف الرقمي: النص ظاهر وقابل للتحديد، والرسومات محفوظة. إذا وافقت نترجم الملف المعالج نفسه." if needs_review else ""))
