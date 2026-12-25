@@ -18,6 +18,7 @@ from PIL import Image, ImageFilter
 
 from arabic_style import font_css, style_css
 from documents import slide_copy_layout, is_slide_copy_pdf
+from slide_geometry import plain_native, native_words, raster_words, locate, verify_clean, words
 from html_pilot import PilotFailure
 
 AR=re.compile(r"[\u0600-\u06ff]")
@@ -33,7 +34,10 @@ def slide_schema():
         return {"type":"object","properties":p,"required":list(required),"additionalProperties":False}
     string={"type":"string"}; boolean={"type":"boolean"}
     box={"type":"array","items":{"type":"integer"}}
+    run=obj({"original":string,"arabic":string,"color":string,"bold":boolean,"italic":boolean,"serif":boolean},
+            ("original","arabic","color"))
     block=obj({"original":string,"arabic":string,"box":box,"target":box,"color":string,
+               "runs":{"type":"array","items":run},
                "font_size":{"type":"number"},"bold":boolean,"italic":boolean,"serif":boolean,
                "align":string,"keep":boolean},("original","arabic","box","color","font_size"))
     page=obj({"page":{"type":"integer"},"blocks":{"type":"array","items":block}},("page","blocks"))
@@ -73,6 +77,14 @@ align='center' for centered headings, 'right' for normal Arabic, or 'left' only 
 CSS. Preserve equations, chemical symbols, units, numerals, badge numbers, and
 untranslatable literal names in place: use keep=true and arabic equal original for
 those elements, not for ordinary English text. A truly textless slide has blocks=[].
+For a plain text slide, all body paragraphs and bullet lists share the right
+text margin; centered titles remain centered. Do not mirror text positions
+on illustrated slides. For mixed inline styles, include runs: an ordered array
+of {{"original":"matching exact English fragment","arabic":"its Arabic fragment",
+"color":"#FF0000","bold":true,"italic":false,"serif":false}}. Include every
+part of the sentence, in Arabic reading order, with the original emphasis colors,
+bold and italic. The concatenated run Arabic values (including spaces) must equal
+the whole arabic value. Do not set a whole mixed-color paragraph black.
 Arabic must be faithful, compact, readable, and not omit information. Return every
 requested page exactly once, no commentary or markdown."""
     
@@ -173,7 +185,7 @@ def _inpaint(roi, mask, bg, flat):
         raise ValueError("slide_mask_uncertain")
     roi[mask]=np.rint(values[mask]).clip(0,255).astype(np.uint8)
 
-def erase_text(image, rect, page_rect, color):
+def erase_text(image, rect, page_rect, color, glyph_only=False):
     """Find text-like pixels using foreground and local background evidence.
     Flat panels use their actual color; gradients/textures use local interpolation.
     Pixels outside the erase box are unchanged.
@@ -204,7 +216,11 @@ def erase_text(image, rect, page_rect, color):
         raise ValueError("slide_mask_uncertain")
     inner_bg=np.median(pool,axis=0)
     inner_variation=float(np.percentile(np.linalg.norm(pool-inner_bg,axis=1),80))
-    flat=inner_variation<44
+    # A localized word box can include the white rim of a colored card.
+    # When one background color still dominates, use its smooth local
+    # field rather than interpolating the unrelated rim into the letters.
+    dominant=np.linalg.norm(pool-inner_bg,axis=1)<40
+    flat=inner_variation<44 or (glyph_only and dominant.mean()>=.68)
     if flat:
         direction=fg-inner_bg
         denom=float(np.dot(direction,direction))
@@ -213,7 +229,13 @@ def erase_text(image, rect, page_rect, color):
         projection=np.clip(((src-inner_bg)*direction).sum(axis=2)/denom,0,1)
         predicted=inner_bg+projection[:,:,None]*direction
         residual=np.linalg.norm(src-predicted,axis=2)
-    mask=(projection>.08)&(residual<(70 if flat else 45))
+    mask=(projection>(.045 if glyph_only and flat else .08))&(residual<(70 if flat else 45))
+    if glyph_only and flat:
+        # Keep weak antialias pixels only next to actual strong ink, not a
+        # similarly directed but differently colored panel rim.
+        core=(np.linalg.norm(src-fg,axis=2)<105)&(projection>.38)
+        nearby=np.asarray(Image.fromarray(core.astype(np.uint8)*255).filter(ImageFilter.MaxFilter(7)))>0
+        mask&=nearby
     if not flat:
         mask&=(np.linalg.norm(src-fg,axis=2)<125)
     if mask.sum()<max(3,roi.shape[0]*roi.shape[1]*.001) or mask.mean()>.66:
@@ -229,8 +251,21 @@ def erase_text(image, rect, page_rect, color):
         # reconstruct its local gradient from unpainted edge/background pixels.
         # Fill the tight detected ink footprint, not the entire text cell.
         # This catches faint antialiasing without flattening the colored panel.
+        # Preserve long thin border rules near the top/bottom of a word box.
+        # Local OCR sometimes includes a bit of the rounded panel border.
+        protected=np.zeros(mask.shape[0],dtype=bool)
+        if glyph_only and mask.shape[1]>30:
+            for y,row in enumerate(mask):
+                if y<mask.shape[0]*.22 or y>mask.shape[0]*.78:
+                    indexes=np.flatnonzero(row)
+                    if len(indexes):
+                        longest=max(len(k) for k in np.split(indexes,np.where(np.diff(indexes)>1)[0]+1))
+                        if longest>.52*mask.shape[1]:
+                            protected[max(0,y-2):min(len(protected),y+3)]=True
+            mask[protected]=False
         ink=Image.fromarray(mask.astype(np.uint8)*255)
         expanded=np.asarray(ink.filter(ImageFilter.MaxFilter(5)))>0
+        expanded[protected]=False
         if expanded.mean()>.86:
             # On a tightly bounded small label, dilation can cover nearly
             # every pixel even though the undilated ink and background are
@@ -239,9 +274,62 @@ def erase_text(image, rect, page_rect, color):
             if inner_variation>=28 or far.mean()<.35:
                 raise ValueError("slide_mask_uncertain")
             expanded=np.asarray(ink.filter(ImageFilter.MaxFilter(3)))>0
+            expanded[protected]=False
             if expanded.mean()>.86:
                 expanded=mask
         mask=expanded
+        if glyph_only:
+            # Smooth local background fit, avoiding visible horizontal bands
+            # from independent row medians. Only replace actual glyph pixels.
+            good=far & ~mask & (np.linalg.norm(src-inner_bg,axis=2)<32)
+            gy,gx=np.nonzero(good)
+            if len(gx)<max(8,int(mask.size*.08)):
+                raise ValueError("slide_mask_uncertain")
+            def basis(x,y):
+                x=x/max(1,src.shape[1]-1);y=y/max(1,src.shape[0]-1)
+                return np.column_stack((np.ones_like(x),x,y,x*y,x*x,y*y))
+            step=max(1,len(gx)//12000)
+            gx,gy=gx[::step],gy[::step]
+            A=basis(gx,gy); values=src[gy,gx]
+            coeff=np.linalg.lstsq(A,values,rcond=None)[0]
+            err=np.linalg.norm(A@coeff-values,axis=1)
+            clean=err<=max(7,float(np.percentile(err,75)))
+            if clean.sum()>=8:coeff=np.linalg.lstsq(A[clean],values[clean],rcond=None)[0]
+            # For a confidently uniform colored field, replace the narrow
+            # text footprint. This also removes low-contrast compression
+            # remnants. Only glyph-shaped painting is used near panel rules.
+            if not protected.any() and (residual<70).mean()>.97 and inner_variation<28:
+                ys,xs=np.nonzero(mask)
+                if len(ys) and ys.min()>0 and ys.max()<mask.shape[0]-1:
+                    mask[ys.min():ys.max()+1,xs.min():xs.max()+1]=True
+            # On a strongly dominant, uniformly colored panel, replacing a
+            # whole localized ink footprint avoids a silhouette of the old
+            # glyphs from small background color differences. Protect known
+            # panel-edge rows; never do this on a photographic region.
+            if dominant.mean()>=.68 and (residual<85).mean()>.86:
+                strong=(projection>.42)&(np.linalg.norm(src-fg,axis=2)<105)&~protected[:,None]
+                ys,xs=np.nonzero(strong)
+                if len(ys)>5:
+                    ylo=max(0,ys.min()-2);yhi=min(mask.shape[0],ys.max()+3)
+                    xlo=max(0,xs.min()-2);xhi=min(mask.shape[1],xs.max()+3)
+                    mask[ylo:yhi,xlo:xhi]=True;mask[protected]=False
+            yy,xx=np.nonzero(mask); estimate=basis(xx,yy)@coeff
+            # Guard ill-conditioned extrapolation at the edge of a text box.
+            estimate=np.clip(estimate,inner_bg-45,inner_bg+45)
+            # A colored panel often has a cleaner reference immediately
+            # outside the text. Read (never paint) narrow side strips.
+            if x0>=6 and x1+6<=image.shape[1]:
+                left=np.median(image[y0:y1,x0-6:x0].astype(np.float32),axis=1)
+                right=np.median(image[y0:y1,x1:x1+6].astype(np.float32),axis=1)
+                valid=(np.linalg.norm(left-right,axis=1)<42)&(np.linalg.norm(left-inner_bg,axis=1)<72)&(np.linalg.norm(right-inner_bg,axis=1)<72)&(np.linalg.norm(left-fg,axis=1)>65)&(np.linalg.norm(right-fg,axis=1)>65)
+                if valid.mean()>.65:
+                    positions=np.flatnonzero(valid)
+                    ll=np.column_stack([np.interp(np.arange(len(valid)),positions,left[valid,c]) for c in range(3)])
+                    rr=np.column_stack([np.interp(np.arange(len(valid)),positions,right[valid,c]) for c in range(3)])
+                    ratio=(xx/max(1,src.shape[1]-1))[:,None]
+                    estimate=ll[yy]*(1-ratio)+rr[yy]*ratio
+            roi[mask]=np.rint(estimate).clip(0,255).astype(np.uint8)
+            return int(mask.sum())
         yy,xx=np.nonzero(mask)
         ix0,ix1,iy0,iy1=xx.min(),xx.max()+1,yy.min(),yy.max()+1
         width=src.shape[1]
@@ -304,19 +392,97 @@ def _layout_blocks(page,payload):
             size=b.get("font_size")
             if type(size) not in (int,float) or not 5<=float(size)<=200:
                 raise ValueError("slide_text_fit")
-        # Source erase regions must not collide; padding may overlap a little.
-        if any((r&q).get_area()>.18*min(r.get_area(),q.get_area()) for q,_ in result):
-            raise ValueError("slide_box_overlap")
         result.append((r,b))
-    _native_coverage(page,result)
     return result
+
+def _native_style(page,regions,b):
+    spans=[]
+    for block in page.get_text("dict",flags=pdf.TEXTFLAGS_DICT & ~pdf.TEXT_PRESERVE_IMAGES)["blocks"]:
+        for line in block.get("lines",[]):
+            for span in line["spans"]:
+                r=pdf.Rect(span["bbox"])
+                if page.rotation:r=r*page.rotation_matrix
+                if not words(span["text"]) or not any((r&q).get_area()>.12*min(r.get_area(),q.get_area()) for q in regions):
+                    continue
+                spans.append(span)
+    if not spans:return b
+    def style(span):
+        flags=span["flags"]
+        return {"color":f'#{span["color"]:06x}',"bold":bool(flags&16),"italic":bool(flags&2),"serif":bool(flags&4)}
+    base=max(spans,key=lambda x:len(x["text"]))
+    b={**b,**style(base),"font_size":base["size"]*1000/page.rect.height}
+    styles={(x["color"],bool(x["flags"]&16),bool(x["flags"]&2)) for x in spans}
+    if len(styles)>1:
+        runs=b.get("runs")
+        if not isinstance(runs,list) or _compact("".join(str(r.get("arabic","")) for r in runs))!=_compact(b["arabic"]):
+            raise ValueError("slide_style_missing")
+        styled=[]
+        for run in runs:
+            expected=set(words(str(run.get("original",""))))
+            if not expected:
+                styled.append({**b,**run});continue
+            scored=[(sum(len(t) for t in expected.intersection(words(x["text"]))),x) for x in spans]
+            score,span=max(scored,key=lambda pair:pair[0])
+            if score<=0:raise ValueError("slide_style_missing")
+            styled.append({**run,**style(span)})
+        actual={(int(r["color"][1:],16),bool(r.get("bold")),bool(r.get("italic"))) for r in styled}
+        if not styles.issubset(actual):raise ValueError("slide_style_missing")
+        b["runs"]=styled
+    else:
+        b.pop("runs",None)
+    return b
+
+def _local_target(page,rect,b,plain):
+    pad=max(2,rect.height*.12)
+    # The measured bounding box, not the shifted Gemini target, sets location.
+    target=rect+pdf.Rect(-pad,-pad,pad,pad)
+    if plain:
+        centered=abs((rect.x0+rect.x1-page.rect.width)/2)<page.rect.width*.08 and rect.width<page.rect.width*.72 and float(b["font_size"])>=65
+        if centered:
+            b["align"]="center"
+        else:
+            b["align"]="right"
+            margin=min(24,max(8,min((r[1].x0 for r in native_words(page)),default=rect.x0)))
+            target.x0=margin;target.x1=page.rect.width-margin
+    else:
+        b["align"]="center" if b.get("align")=="center" else "right"
+        target.y0=rect.y0
+        target.y1+=min(7,rect.height*.25)
+    return target&page.rect
+
+def _background_color(image,rect,page_rect,preferred):
+    # Use model color if appropriate, otherwise recover the actual dominant
+    # contrasting source ink from the measured small text region.
+    x0,y0,x1,y1=_pixels(rect,image.shape,page_rect)
+    roi=image[y0:y1,x0:x1].astype(np.float32)
+    if min(roi.shape[:2])<3:return preferred
+    border=np.concatenate((roi[0],roi[-1],roi[:,0],roi[:,-1]))
+    bg=np.median(border,axis=0)
+    dist=np.linalg.norm(roi-bg,axis=2)
+    candidates=roi[dist>=max(50,float(np.percentile(dist,80)))]
+    if len(candidates)<5:return preferred
+    fg=_rgb(preferred)
+    if np.linalg.norm(fg-bg)>55 and np.percentile(np.linalg.norm(candidates-fg,axis=1),40)<90:return preferred
+    estimate=np.rint(np.median(candidates,axis=0)).astype(int)
+    return "#"+"".join(f"{v:02x}" for v in estimate)
 
 def _text_story(b,size,archive):
     fg=b["color"]
     style=style_css((int(fg[1:],16),size,bool(b.get("bold")),bool(b.get("italic")),bool(b.get("serif")),0))
     # MuPDF Story interprets physical left/right oppositely under dir=rtl.
     align={"center":"center","left":"right","right":"left"}.get(b.get("align"),"left")
-    html='<div dir="rtl" style="'+style+';text-align:'+align+';margin:0;padding:0">'+escape(b["arabic"].strip()).replace("\n","<br>")+"</div>"
+    body=escape(b["arabic"].strip()).replace("\n","<br>")
+    runs=b.get("runs")
+    if isinstance(runs,list) and runs and all(isinstance(r,dict) and isinstance(r.get("arabic"),str) for r in runs):
+        if _compact("".join(r["arabic"] for r in runs))!=_compact(b["arabic"]):
+            raise ValueError("slide_style_missing")
+        parts=[]
+        for r in runs:
+            c=r.get("color",b["color"]);_rgb(c)
+            key=(int(c[1:],16),size,bool(r.get("bold",b.get("bold"))),bool(r.get("italic",b.get("italic"))),bool(r.get("serif",b.get("serif"))),0)
+            parts.append('<span style="'+style_css(key)+'">'+escape(r["arabic"]).replace("\n","<br>")+"</span>")
+        body="".join(parts)
+    html='<div dir="rtl" style="'+style+';text-align:'+align+';margin:0;padding:0">'+body+"</div>"
     return pdf.Story(html,user_css=font_css(archive)+"\nbody,div {margin:0;padding:0;line-height:1.05}",archive=archive)
 
 def _render_arabic(page,out,payload):
@@ -327,9 +493,70 @@ def _render_arabic(page,out,payload):
     scale=min(2.0,2200/max(page.rect.width,page.rect.height))
     pm=page.get_pixmap(matrix=pdf.Matrix(scale,scale),colorspace=pdf.csRGB,alpha=False)
     image=np.array(Image.frombytes("RGB",(pm.width,pm.height),pm.samples))
-    for rect,b in rows:
-        if not b.get("keep",False):
-            erase_text(image,rect,page.rect,b["color"])
+    plain=plain_native(page)
+    native=native_words(page)
+    native_only=bool(native) and not page.get_image_info() and not page.rotation
+    detected=native if native_only else raster_words(image,page.rect)
+    if not native_only:
+        # The OCR engine supplies positions, not translation. Native words
+        # supersede OCR boxes wherever actual PDF text is available.
+        detected=[x for x in detected if not any((x[1]&n[1]).get_area()>.5*x[1].get_area() for n in native)]+native
+    located,used=locate(page,rows,detected,None if native_only else image)
+    adjusted=[]
+    if native_only:
+        with pdf.open() as work:
+            work.insert_pdf(page.parent,from_page=page.number,to_page=page.number)
+            copy=work[0]
+            if any(k not in used and len(n[0])>=3 and n[0].isalpha() for k,n in enumerate(detected)):
+                raise ValueError("slide_native_text_missing")
+            keep_rects=[r for r,b,_ in located if b.get("keep",False)]
+            for block in page.get_text("dict",flags=pdf.TEXTFLAGS_DICT & ~pdf.TEXT_PRESERVE_IMAGES)["blocks"]:
+                for line in block.get("lines",[]):
+                    for span in line["spans"]:
+                        q=pdf.Rect(span["bbox"])
+                        if page.rotation:q=q*page.rotation_matrix
+                        if not any((q&r).get_area()>.3*q.get_area() for r in keep_rects):
+                            copy.add_redact_annot(q,fill=False,cross_out=False)
+            copy.apply_redactions(images=0,graphics=0,text=0)
+            pm=copy.get_pixmap(matrix=pdf.Matrix(scale,scale),colorspace=pdf.csRGB,alpha=False)
+            image=np.array(Image.frombytes("RGB",(pm.width,pm.height),pm.samples))
+            # All translatable native words must be absent after redaction.
+            _native_coverage(page,[(r,b) for r,b,_ in located])
+            if any(len(w[4])>=3 and re.search("[A-Za-z]{3,}",w[4]) and
+                   not any((pdf.Rect(w[:4])&r).get_area()>.25*pdf.Rect(w[:4]).get_area()
+                           for r,b,_ in located if b.get("keep",False))
+                   for w in copy.get_text("words")):
+                raise ValueError("slide_residual_english")
+    else:
+        for rect,b,regions in located:
+            if b.get("keep",False):continue
+            for q in regions:
+                q=(q+pdf.Rect(-2.6,-2.6,2.6,2.6))&page.rect
+                if any((q&r).get_area()>.2*r.get_area() for r,other,rs in located if other is not b for r in rs):
+                    raise ValueError("slide_box_overlap")
+                colors=list(dict.fromkeys([b["color"]]+[r["color"] for r in b.get("runs",[]) if isinstance(r,dict) and isinstance(r.get("color"),str)]))
+                if len(colors)==1:
+                    color=_background_color(image,q,page.rect,colors[0])
+                    erase_text(image,q,page.rect,color,glyph_only=True)
+                else:
+                    # For a multicolored sentence, remove each actual source
+                    # ink separately, leaving other colors alone.
+                    x0,y0,x1,y1=_pixels(q,image.shape,page.rect)
+                    for color in colors:
+                        roi=image[y0:y1,x0:x1].astype(np.float32)
+                        if (np.linalg.norm(roi-_rgb(color),axis=2)<55).sum()<5:continue
+                        erase_text(image,q,page.rect,color,glyph_only=True)
+        verify_clean(image,page,detected,located,used,[r for r,b,_ in located if b.get("keep",False)])
+    for rect,b,regions in located:
+        b=dict(b)
+        if native_only and not b.get("keep",False):
+            b=_native_style(page,regions,b)
+            if b["original"].lstrip().startswith(("-","•")) and not b["arabic"].lstrip().startswith(("-","•")):
+                b["arabic"]="- "+b["arabic"]
+                if b.get("runs"):
+                    b["runs"]=[{"original":"-","arabic":"- ","color":b["color"]}]+b["runs"]
+        adjusted.append((rect,b,_local_target(page,rect,b,plain)))
+    rows=[(r,b) for r,b,t in adjusted]
     dest=out.new_page(width=page.rect.width,height=page.rect.height)
     raster=Image.fromarray(image)
     buf=BytesIO();raster.save(buf,format="PNG");png=buf.getvalue()
@@ -341,10 +568,9 @@ def _render_arabic(page,out,payload):
     dest.insert_image(dest.rect,stream=png)
     archive=pdf.Archive()
     drawn=[]
-    for rect,b in rows:
+    for rect,b,target in adjusted:
         if b.get("keep",False):
             continue
-        target=_target_rect(page,b,rect)
         size=max(7,min(96,float(b["font_size"])*page.rect.height/1000))
         scale_low=min(1,max(.66,7/size))
         # Test actual visible glyphs and avoid accidental collisions, then
