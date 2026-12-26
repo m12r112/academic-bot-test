@@ -794,7 +794,8 @@ def perform_slide_translation(j):
             known_passed=count-len(error.slide_failures)
             if repair_round==3:
                 raise
-            scope=tuple(sorted(p for p in error.slide_failures if 1<=p<=count))
+            scope=tuple(sorted(p for p,c in error.slide_failures.items()
+                               if 1<=p<=count and not c.startswith("slide_text_integrity")))
             if not scope:
                 raise
         j["slide_progress"]=(f"اجتاز {known_passed} من {count} سلايد.\n"
