@@ -33,7 +33,7 @@ HOME = [[("ترجمة مستندات", "translate")], [("تحويل سكان إ�
         [("طلباتي", "orders")], [("تواصل ويّا الدعم", "support")]]
 CONFIG = ("TELEGRAM_BOT_TOKEN", "GEMINI_API_KEY", "GEMINI_TRANSLATION_MODEL", "GEMINI_OCR_MODEL")
 pair_code = None
-active = None
+active = {}
 probe_running = False
 NEEDS_REVIEW = "بانتظار مراجعة الدعم"
 
@@ -52,8 +52,24 @@ def owner():
         x = con.execute("SELECT id FROM owner").fetchone()
     return x[0] if x else None
 
+def additional_owner_ids():
+    raw=os.getenv("ADDITIONAL_OWNER_TELEGRAM_IDS","").strip()
+    if not raw:return ()
+    parts=[p.strip() for p in raw.split(",")]
+    if any(not re.fullmatch(r"[1-9][0-9]{0,18}",p) or int(p)>2**63-1 for p in parts):
+        raise ValueError("ADDITIONAL_OWNER_TELEGRAM_IDS must be comma-separated positive Telegram IDs")
+    return tuple(dict.fromkeys(map(int,parts)))
+
+def owner_ids():
+    primary=owner()
+    return frozenset((() if primary is None else (primary,))+additional_owner_ids())
+
 def allowed(u):
-    return u.effective_chat.type == "private" and u.effective_user.id == owner()
+    return (u.effective_chat.type=="private" and u.effective_user is not None
+            and u.effective_chat.id==u.effective_user.id and u.effective_user.id in owner_ids())
+
+def busy_other(chat_id):
+    return any(key!=chat_id and job.get("stage")=="busy" for key,job in active.items())
 
 async def start(u, c):
     if allowed(u):
@@ -84,10 +100,19 @@ def tariff(key):
     price = setting_number(key)
     return f"{price:,} د.ع/صفحة" if price is not None else "لم يُحدد سعرها"
 
+def ensure_jobs_schema(con, primary):
+    con.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, kind TEXT, state TEXT, updated INTEGER, chat_id INTEGER)")
+    if "chat_id" not in {row[1] for row in con.execute("PRAGMA table_info(jobs)")}:
+        con.execute("ALTER TABLE jobs ADD COLUMN chat_id INTEGER")
+    # Before this version every job belonged to the original single owner.
+    if primary is not None:
+        con.execute("UPDATE jobs SET chat_id=? WHERE chat_id IS NULL",(primary,))
+
 def persist(j, state):
     j["state"] = state
     with db() as con:
-        con.execute("INSERT OR REPLACE INTO jobs VALUES (?,?,?,?)", (j["id"], j["mode"], state, int(time.time())))
+        con.execute("INSERT OR REPLACE INTO jobs (id,kind,state,updated,chat_id) VALUES (?,?,?,?,?)",
+                    (j["id"],j["mode"],state,int(time.time()),j["chat"]))
 
 def quote(j):
     total, scanned = j["pages"]
@@ -140,7 +165,11 @@ async def offer(bot, j):
 async def document(u, c):
     if not allowed(u):
         return
-    j = active
+    chat_id=u.effective_chat.id
+    j=active.get(chat_id)
+    if probe_running or busy_other(chat_id):
+        await u.message.reply_text("أكو تجربة أخرى قيد المعالجة، جرّب بعد ما تخلص.")
+        return
     if not j or j.get("stage") != "upload":
         await u.message.reply_text("اختار الخدمة من /start أولاً، أو انتظر الطلب الجاري.")
         return
@@ -1301,7 +1330,7 @@ def token_report(j, *, interrupted=False):
 
 def slide_owner_diagnostic(error, chat):
     """Private test-owner excerpt; never put raw reply or geometry into public logs."""
-    if chat is None or chat!=owner():return ""
+    if chat is None or chat not in owner_ids():return ""
     snippets=getattr(error,"slide_diagnostics",{})
     details=getattr(error,"slide_geometry_details",{})
     text=""
@@ -1615,7 +1644,7 @@ def resume_ocr(job_id, chat_id, action='convert'):
     # Owner-only callers may resume the newest failed job after a restart.
     con=db()
     try:
-        row=con.execute("SELECT id,kind,state FROM jobs ORDER BY updated DESC,rowid DESC LIMIT 1").fetchone()
+        row=con.execute("SELECT id,kind,state FROM jobs WHERE chat_id=? ORDER BY updated DESC,rowid DESC LIMIT 1",(chat_id,)).fetchone()
     finally:
         con.close()
     if (not row or row[0]!=job_id or row[1] not in ("translate","ocr")
@@ -1641,47 +1670,52 @@ def resume_ocr(job_id, chat_id, action='convert'):
 
 
 async def background_trial(u,c):
-    global active
     if not allowed(u):
         return
-    if active and active.get("stage")=="busy":
+    chat_id=u.effective_chat.id
+    j=active.get(chat_id)
+    if probe_running or busy_other(chat_id) or (j and j.get("stage")=="busy"):
         await u.effective_message.reply_text("انتظر الطلب الجاري.")
         return
     with db() as con:
-        pending=con.execute("SELECT id FROM jobs WHERE kind='translate' AND state='background_pending' ORDER BY updated DESC LIMIT 1").fetchone()
+        pending=con.execute("SELECT id FROM jobs WHERE chat_id=? AND kind='translate' AND state='background_pending' ORDER BY updated DESC LIMIT 1",(chat_id,)).fetchone()
     if pending and not c.args:
         await u.effective_message.reply_text("أكمل نفس الطلب المحفوظ.",
             reply_markup=keyboard([[("متابعة نفس الطلب","bgresume")]],{"id":pending[0]}))
         return
-    if active and active.get("stage") not in ("done","cancelled","support_review","background_pending"):
+    if j and j.get("stage") not in ("done","cancelled","support_review","background_pending"):
         await u.effective_message.reply_text("أكمل الطلب الحالي أو ألغه أولًا.")
         return
     key=secrets.token_hex(5)
     directory=DATA/key
     directory.mkdir()
     (directory/"background-trial").touch()
-    active={"id":key,"mode":"translate","dir":directory,"chat":u.effective_chat.id,
+    j={"id":key,"mode":"translate","dir":directory,"chat":u.effective_chat.id,
             "stage":"upload","background_trial":True}
-    persist(active,"بانتظار الملف")
+    active[chat_id]=j
+    persist(j,"بانتظار الملف")
     await u.effective_message.reply_text(
         "ارفع PDF نصي تجريبي غير حساس. Google تحفظ الطلب مؤقتًا بهالوضع.",
-        reply_markup=keyboard([[("إلغاء","cancel")]],active))
+        reply_markup=keyboard([[("إلغاء","cancel")]],j))
 
 
 async def click(u, c):
-    global active
     q = u.callback_query
     await q.answer()
     if not allowed(u):
         return
     a = q.data
-    j = active
+    chat_id=u.effective_chat.id
+    j=active.get(chat_id)
+    if a not in ("orders","support") and (probe_running or busy_other(chat_id)):
+        await q.message.reply_text("أكو تجربة أخرى قيد المعالجة، جرّب بعد ما تخلص.")
+        return
     if a=="bgocrstart":
         if j and j.get("stage")=="busy":
             await q.message.reply_text("انتظر الطلب الجاري أولاً.")
             return
         with db() as con:
-            pending=next((row for row in con.execute("SELECT id,state FROM jobs WHERE kind='ocr' AND state IN ('background_pending',?) ORDER BY updated DESC",(NEEDS_REVIEW,)) if row[1]=="background_pending" or (DATA/row[0]/"background-ocr-result.html").is_file()),None)
+            pending=next((row for row in con.execute("SELECT id,state FROM jobs WHERE chat_id=? AND kind='ocr' AND state IN ('background_pending',?) ORDER BY updated DESC",(chat_id,NEEDS_REVIEW)) if row[1]=="background_pending" or (DATA/row[0]/"background-ocr-result.html").is_file()),None)
         if pending and (DATA/pending[0]/"background-ocr-trial").is_file():
             await q.message.reply_text("أكمل نفس طلب التحويل المحفوظ.",reply_markup=keyboard([[("متابعة نفس الطلب","bgocrresume")]],{"id":pending[0]}))
             return
@@ -1693,9 +1727,10 @@ async def click(u, c):
         directory.mkdir()
         (directory/"background-ocr-trial").touch()
         (directory/"background-ocr-html").touch()
-        active={"id":key,"mode":"ocr","dir":directory,"chat":u.effective_chat.id,"stage":"upload","ocr_background_trial":True}
-        persist(active,"بانتظار الملف")
-        await q.message.reply_text("ارفع PDF مصوّر غير حساس لتحويله إلى PDF رقمي قابل للبحث والنسخ. Google ستحفظ الطلب مؤقتاً بهذا الوضع، ولن يُرسل شيء قبل موافقتك على التحويل.",reply_markup=keyboard([[("إلغاء","cancel")]],active))
+        j={"id":key,"mode":"ocr","dir":directory,"chat":u.effective_chat.id,"stage":"upload","ocr_background_trial":True}
+        active[chat_id]=j
+        persist(j,"بانتظار الملف")
+        await q.message.reply_text("ارفع PDF مصوّر غير حساس لتحويله إلى PDF رقمي قابل للبحث والنسخ. Google ستحفظ الطلب مؤقتاً بهذا الوضع، ولن يُرسل شيء قبل موافقتك على التحويل.",reply_markup=keyboard([[("إلغاء","cancel")]],j))
         return
     if re.fullmatch(r"[0-9a-f]{10}:bgocrresume",a):
         if j and j.get("stage")=="busy":
@@ -1703,7 +1738,7 @@ async def click(u, c):
         key=a.split(":",1)[0]
         directory=DATA/key
         with db() as con:
-            row=con.execute("SELECT kind,state FROM jobs WHERE id=?",(key,)).fetchone()
+            row=con.execute("SELECT kind,state FROM jobs WHERE id=? AND chat_id=?",(key,chat_id)).fetchone()
         if (not row or row[0]!="ocr" or not (directory/"background-ocr-trial").is_file()
                 or (row[1]!="background_pending" and not (row[1]==NEEDS_REVIEW and (directory/"background-ocr-result.html").is_file()))):
             return
@@ -1712,10 +1747,11 @@ async def click(u, c):
             await q.message.reply_text("رقم طلب Google غير مؤكد؛ لن أعيد إرسال الملف تلقائياً.")
             return
         pages=await asyncio.to_thread(scan_pages,source)
-        if not pages[1] or (active and active.get("stage")=="busy"):
+        if not pages[1] or busy_other(chat_id) or (active.get(chat_id) and active[chat_id].get("stage")=="busy"):
             return
-        active={"id":key,"mode":"ocr","dir":directory,"file":source,"chat":u.effective_chat.id,"pages":pages,"stage":"busy","ocr_background_trial":True}
-        c.application.create_task(process(c.bot,active,"ocr"),update=u)
+        j={"id":key,"mode":"ocr","dir":directory,"file":source,"chat":u.effective_chat.id,"pages":pages,"stage":"busy","ocr_background_trial":True}
+        active[chat_id]=j
+        c.application.create_task(process(c.bot,j,"ocr"),update=u)
         return
     if re.fullmatch(r"[0-9a-f]{10}:bgresume",a):
         if j and j.get("stage")=="busy":
@@ -1723,18 +1759,19 @@ async def click(u, c):
         key=a.split(":",1)[0]
         directory=DATA/key
         with db() as con:
-            row=con.execute("SELECT kind,state FROM jobs WHERE id=?",(key,)).fetchone()
+            row=con.execute("SELECT kind,state FROM jobs WHERE id=? AND chat_id=?",(key,chat_id)).fetchone()
         if not row or row!=("translate","background_pending") or not (directory/"background-trial").is_file():
             return
         source=directory/"original.pdf"
         if not source.is_file() or not (directory/"background-main.json").is_file():
             return
         pages=await asyncio.to_thread(scan_pages,source)
-        if pages[1] or (active and active.get("stage")=="busy"):
+        if pages[1] or busy_other(chat_id) or (active.get(chat_id) and active[chat_id].get("stage")=="busy"):
             return
-        active={"id":key,"mode":"translate","dir":directory,"file":source,"chat":u.effective_chat.id,
+        j={"id":key,"mode":"translate","dir":directory,"file":source,"chat":u.effective_chat.id,
                 "pages":pages,"stage":"busy","background_trial":True}
-        c.application.create_task(process(c.bot,active,"translate",suffix="pdf"),update=u)
+        active[chat_id]=j
+        c.application.create_task(process(c.bot,j,"translate",suffix="pdf"),update=u)
         return
     if a == "ocr":
         await q.message.reply_text("تم استبدال هذا الزر بزر «تحويل سكان إلى PDF رقمي». افتح القائمة من /start.",reply_markup=keyboard(HOME))
@@ -1746,14 +1783,15 @@ async def click(u, c):
         if j and j.get("stage") not in ("done","cancelled","support_review","background_pending"):
             persist(j,"ملغى")
         key = secrets.token_hex(5)
-        active = {"id":key,"mode":a,"dir":DATA/key,"chat":u.effective_chat.id,"stage":"upload"}
-        persist(active,"بانتظار الملف")
-        await q.message.reply_text("ارفع PDF أو Word (.docx) أو PowerPoint (.pptx) أو Excel (.xlsx)، حسب الخدمة. ما ينرسل شي إلى Gemini إلا بعد ما توافق.", reply_markup=keyboard([[("إلغاء","cancel")]],active))
+        j = {"id":key,"mode":a,"dir":DATA/key,"chat":u.effective_chat.id,"stage":"upload"}
+        active[chat_id]=j
+        persist(j,"بانتظار الملف")
+        await q.message.reply_text("ارفع PDF أو Word (.docx) أو PowerPoint (.pptx) أو Excel (.xlsx)، حسب الخدمة. ما ينرسل شي إلى Gemini إلا بعد ما توافق.", reply_markup=keyboard([[("إلغاء","cancel")]],j))
         return
     if a == "orders":
         with db() as con:
-            rows = con.execute("SELECT id,kind,state FROM jobs ORDER BY rowid DESC LIMIT 15").fetchall()
-            count = con.execute("SELECT COUNT(*) from jobs").fetchone()[0]
+            rows = con.execute("SELECT id,kind,state FROM jobs WHERE chat_id=? ORDER BY rowid DESC LIMIT 15",(chat_id,)).fetchall()
+            count = con.execute("SELECT COUNT(*) from jobs WHERE chat_id=?",(chat_id,)).fetchone()[0]
         body = "\n".join(f"#{k} | {'ترجمة' if m=='translate' else 'تحويل'} | {s}" for k,m,s in rows)
         if j and j.get("stage")=="busy" and j.get("processing_started") is not None:
             elapsed=int(time.monotonic()-j["processing_started"])
@@ -1771,13 +1809,13 @@ async def click(u, c):
             saved=await asyncio.to_thread(resume_ocr,saved_id,u.effective_chat.id,saved_action)
         except (OSError,ValueError,sqlite3.Error):
             saved=None
-        if active is None and saved:
-            active=saved
-        j=active
+        if active.get(chat_id) is None and saved:
+            active[chat_id]=saved
+        j=active.get(chat_id)
     if re.fullmatch(r"[0-9a-f]{10}:help",a):
         job_id=a.split(":",1)[0]
         with db() as con:
-            if not con.execute("SELECT 1 FROM jobs WHERE id=?",(job_id,)).fetchone():
+            if not con.execute("SELECT 1 FROM jobs WHERE id=? AND chat_id=?",(job_id,chat_id)).fetchone():
                 return
         from urllib.parse import quote as url_quote
         phone = os.getenv("SUPPORT_WHATSAPP","").strip()
@@ -1874,7 +1912,7 @@ async def test_gemini(u,c,alternate=False):
     global probe_running
     if not allowed(u):
         return
-    if probe_running or (active and active.get("stage")=="busy"):
+    if probe_running or any(job.get("stage")=="busy" for job in active.values()):
         await u.message.reply_text("أكو طلب قيد الشغل، انتظر يكمل قبل الفحص.")
         return
     probe_running=True
@@ -1919,7 +1957,7 @@ async def test_background(u,c):
     global probe_running
     if not allowed(u):
         return
-    if probe_running or (active and active.get("stage")=="busy"):
+    if probe_running or any(job.get("stage")=="busy" for job in active.values()):
         await u.effective_message.reply_text("\u0627\u0646\u062a\u0638\u0631 \u0627\u0643\u062a\u0645\u0627\u0644 \u0627\u0644\u0637\u0644\u0628 \u0627\u0644\u062d\u0627\u0644\u064a.")
         return
     probe_running=True
@@ -1953,7 +1991,7 @@ async def test_html(u, c):
     global probe_running
     if not allowed(u):
         return
-    if probe_running or (active and active.get("stage") == "busy"):
+    if probe_running or any(job.get("stage")=="busy" for job in active.values()):
         await u.message.reply_text("أكو طلب قيد العمل. جرّب /test_html بعد ما يخلص.")
         return
     probe_running = True
@@ -2028,10 +2066,18 @@ def main():
         val = os.getenv(key,"").strip()
         if val and not val.isdecimal():
             raise SystemExit("Use digits for "+key)
+    try:
+        extra=additional_owner_ids()
+    except ValueError:
+        raise SystemExit("Use comma-separated positive IDs in ADDITIONAL_OWNER_TELEGRAM_IDS") from None
     DATA.mkdir(exist_ok=True)
     with db() as con:
         con.execute("CREATE TABLE IF NOT EXISTS owner (id INTEGER NOT NULL)")
-        con.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, kind TEXT, state TEXT, updated INTEGER)")
+    primary=owner()
+    if extra and primary is None:
+        raise SystemExit("Set OWNER_TELEGRAM_ID or pair the primary owner before adding accounts")
+    with db() as con:
+        ensure_jobs_schema(con,primary)
         for key,kind in con.execute("SELECT id,kind FROM jobs WHERE kind IN ('translate','ocr') AND state=?",("قيد المعالجة",)):
             marker,checkpoint=("background-ocr-trial","background-ocr.json") if kind=="ocr" else ("background-trial","background-main.json")
             if re.fullmatch(r"[0-9a-f]{10}",key) and (DATA/key/marker).is_file() and (DATA/key/checkpoint).is_file():
