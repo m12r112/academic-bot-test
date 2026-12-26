@@ -1589,6 +1589,9 @@ async def process(bot, j, kind, suffix=None, single=None):
             if j.pop("translation_repair_failed",False):
                 notice+=" (حتى بعد محاولة التصحيح الآلية)."
             notice+=f" ما أرسلت PDF ناقص؛ الملف الأصلي محفوظ.\nرمز التشخيص: {safe_code}{page_note}"
+            if getattr(error,"glyph_diagnostics",None):
+                details="؛ ".join(f"{p}: "+", ".join(items) for p,items in error.glyph_diagnostics.items())
+                notice+="\nفحص الخط (قد يظهر U+FFFD بدل المحرف الأصلي): "+details[:500]
             if getattr(error,"missing_elements",None):
                 details="؛ ".join(f"{p}: نص {v['text']}، صور {v['figures']}" for p,v in error.missing_elements.items())
                 notice+="\nالعناصر الناقصة (معرّفات الفقرات والصور): "+details[:500]
