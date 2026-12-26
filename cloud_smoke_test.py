@@ -2373,3 +2373,24 @@ with pdf.open() as original, pdf.open() as canvas:
     except ValueError as exc:
         assert "visual content changed" in str(exc)
 print("DETACHED_SOURCE_GRAPHIC_AND_VISUAL_PIXEL_GUARD_PASS")
+
+
+# The actual alkene lecture revealed a lower-margin subscript clipped by the
+# folio filter, and Symbol-font list bullets parsed as ordinary prose.
+from pdf_preservation import _generic_bands, _adjacent_numeric_fragment, _with_list_marker
+assert _LIST_START.match("\uf0b7 Unsaturated = contain a double bond")
+assert "\uf0b7" not in _with_list_marker("<p>ترجمة</p>","\uf0b7 Unsaturated")
+assert "•" in _with_list_marker("<p>ترجمة</p>","\uf0b7 Unsaturated")
+with pdf.open() as source:
+    page=source.new_page(width=595,height=842)
+    page.insert_text((45,710),"The most substituted alkene is",fontname="hebo",fontsize=14)
+    page.insert_text((45,730),"favoured.",fontname="hebo",fontsize=14)
+    page.insert_text((75,760),"CH",fontname="hebo",fontsize=14)
+    x=75+pdf.get_text_length("CH",fontname="hebo",fontsize=14)
+    page.insert_text((x,764),"2",fontname="hebo",fontsize=9)
+    page.insert_text((295,825),"1",fontsize=10)
+    rows=_generic_bands(page)
+    assert any(t.endswith("2") and r.x1>x+2 for r,t in rows),rows
+    assert not any(t=="1" for _,t in rows),rows
+    assert any("alkene is favoured." in t for _,_,t in _document_blocks(page)),_document_blocks(page)
+print("LOW_MARGIN_SUBSCRIPT_SYMBOL_BULLET_AND_BOLD_WRAP_PASS")
