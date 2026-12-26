@@ -49,23 +49,20 @@ def transport_failure(error):
     return kind
 
 
-def call_with_service_retry(send_once,sleep=time.sleep):
-    try:
-        return send_once()
-    except Exception as error:
-        if error_code(error)==503:
-            delay=delay_from_error(error)
-            if delay>60:
-                raise GeminiUnavailable(delay) from None
-        elif error_code(error) is None and transport_failure(error)=="not_sent":
-            delay=5
-        else:
-            raise
-    # The callback reapplies local pacing and charges every attempt to the cap.
-    sleep(delay)
-    try:
-        return send_once()
-    except Exception as error:
-        if error_code(error)==503:
-            raise GeminiUnavailable(delay_from_error(error)) from None
-        raise
+def call_with_service_retry(send_once,sleep=time.sleep,*,max_attempts=2,max_wait=60):
+    # Only definite 503s may be retried with backoff. Do not replay a
+    # request after an ambiguous read/write timeout or any quota error.
+    for attempt in range(max_attempts):
+        try:
+            return send_once()
+        except Exception as error:
+            if error_code(error)==503:
+                delay=max(delay_from_error(error),30*2**attempt)
+                if attempt+1>=max_attempts or delay>max_wait:
+                    raise GeminiUnavailable(delay_from_error(error)) from None
+            elif attempt==0 and error_code(error) is None and transport_failure(error)=="not_sent":
+                delay=5
+            else:
+                raise
+        # Reapply provider/local pacing for every attempt.
+        sleep(delay)
