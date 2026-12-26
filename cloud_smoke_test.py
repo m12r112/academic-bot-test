@@ -1181,9 +1181,10 @@ with tempfile.TemporaryDirectory() as d:
             meta=error.slide_geometry_details[1]
             assert meta["box"]==[100,200,300,400] and meta["occurrences"]==4 and meta["exact_blocks"]==1
             assert [v["b"] for v in meta["matching_boxes"]]==[1,2,3]
-            ns={"owner":lambda:123,"json":json}
+            ns={"owner_ids":lambda:{123,124},"json":json}
             exec(compile(ast.Module(body=[funcs["slide_owner_diagnostic"]],type_ignores=[]),"private-diagnostic","exec"),ns)
             assert ns["slide_owner_diagnostic"](error,456)=="" and ns["slide_owner_diagnostic"](error,None)==""
+            assert ns["slide_owner_diagnostic"](error,124)
             report=ns["slide_owner_diagnostic"](error,123)
             assert "Marrow spaces" in report and "[100,200,300,400]" in report and '"occurrences":4' in report
             assert "unrelated" not in report and not (d/"out.pdf").exists()
@@ -1628,16 +1629,16 @@ for kind in ("translate","ocr"):
             "persist":lambda j,state:persisted.append(state),"nnext":lambda gen:next(gen,False),
             "perform_translation":slow,"perform_ocr":slow,
             "token_report":lambda *a,**kw:"TOKEN_REPORT","keyboard":lambda rows,j=None:rows,
-            "active":job,"allowed":lambda u:True}
-        exec(compile(ast.Module(body=[funcs["process"],funcs["click"]],type_ignores=[]),"stop-click","exec"),ns)
+            "active":{1:job},"allowed":lambda u:True,"probe_running":False}
+        exec(compile(ast.Module(body=[funcs["process"],funcs["click"],funcs["busy_other"]],type_ignores=[]),"stop-click","exec"),ns)
         async def scenario():
             task=asyncio.create_task(ns["process"](Bot(),job,kind,suffix="pdf"))
             await asyncio.sleep(.035)
             q.data=job["id"]+":stop_processing_stale"
-            await ns["click"](SimpleNamespace(callback_query=q),SimpleNamespace())
+            await ns["click"](SimpleNamespace(callback_query=q,effective_chat=SimpleNamespace(id=1)),SimpleNamespace())
             assert not job["stop_event"].is_set()
             q.data=job["id"]+":"+job["stop_action"]
-            await ns["click"](SimpleNamespace(callback_query=q),SimpleNamespace())
+            await ns["click"](SimpleNamespace(callback_query=q,effective_chat=SimpleNamespace(id=1)),SimpleNamespace())
             assert job["stage"]=="busy" and job["stop_event"].is_set()
             await task
         asyncio.run(scenario())
@@ -2006,3 +2007,74 @@ with tempfile.TemporaryDirectory() as d:
             assert v in joined,v
         assert re.search(r"[\u0621-\u064a]",joined)
 print("SCIENTIFIC_KEEP_LOCAL_RESUME_FINAL_PDF_AND_REJECTION_DETAILS_PASS")
+
+
+# Two trusted test identities; never expose another chat's jobs or callbacks.
+import sqlite3
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    env={"OWNER_TELEGRAM_ID":"101","ADDITIONAL_OWNER_TELEGRAM_IDS":"202, 303,202"}
+    def fake_db():
+        return sqlite3.connect(d/"isolated.sqlite3")
+    ns={"os":SimpleNamespace(getenv=lambda key,default="":env.get(key,default)),
+        "sqlite3":sqlite3,"db":fake_db,"re":re,"time":time,"DATA":d,
+        "asyncio":asyncio,"active":{},"probe_running":False,
+        "keyboard":lambda rows,j=None:rows,"HOME":[]}
+    names=("owner","additional_owner_ids","owner_ids","allowed","busy_other","ensure_jobs_schema","persist","resume_ocr","click")
+    exec(compile(ast.Module(body=[funcs[name] for name in names],type_ignores=[]),"multi-owner","exec"),ns)
+    def update(chat, user=None, kind="private",query=None):
+        return SimpleNamespace(effective_chat=SimpleNamespace(id=chat,type=kind),
+                               effective_user=SimpleNamespace(id=chat if user is None else user),
+                               callback_query=query)
+    assert ns["owner_ids"]()=={101,202,303}
+    assert all(ns["allowed"](update(i)) for i in (101,202,303))
+    assert not ns["allowed"](update(404)) and not ns["allowed"](update(202,kind="group"))
+    assert not ns["allowed"](update(202,user=101))
+    for invalid in ("202,","202,foo","-5","0","9223372036854775808"):
+        env["ADDITIONAL_OWNER_TELEGRAM_IDS"]=invalid
+        try:ns["additional_owner_ids"]()
+        except ValueError:pass
+        else:raise AssertionError("invalid additional ID accepted")
+    env["ADDITIONAL_OWNER_TELEGRAM_IDS"]="202"
+    with fake_db() as con:
+        con.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY,kind TEXT,state TEXT,updated INTEGER)")
+        con.execute("INSERT INTO jobs VALUES (?,?,?,?)",("a"*10,"translate","توقّف، تگدر تعيد المحاولة",1))
+        ns["ensure_jobs_schema"](con,101)
+        ns["ensure_jobs_schema"](con,101)
+        assert con.execute("SELECT chat_id FROM jobs").fetchone()==(101,)
+    job1={"id":"a"*10,"mode":"translate","chat":101,"dir":d,"stage":"review"}
+    job2={"id":"b"*10,"mode":"translate","chat":202,"dir":d,"stage":"quote"}
+    ns["persist"](job2,"بانتظار موافقتك")
+    ns["active"].update({101:job1,202:job2})
+    assert ns["resume_ocr"]("a"*10,202,"pdf") is None
+    assert ns["resume_ocr"]("b"*10,101,"pdf") is None
+    class Message:
+        def __init__(self):self.replies=[]
+        async def reply_text(self,text,**kw):self.replies.append(text)
+    class Query:
+        def __init__(self,data):self.data=data;self.message=Message()
+        async def answer(self):pass
+    async def test_accounts():
+        q1=Query("orders");q2=Query("orders");q3=Query("orders")
+        await ns["click"](update(101,query=q1),SimpleNamespace())
+        await ns["click"](update(202,query=q2),SimpleNamespace())
+        await ns["click"](update(404,query=q3),SimpleNamespace())
+        assert "a"*10 in q1.message.replies[0] and "b"*10 not in q1.message.replies[0]
+        assert "b"*10 in q2.message.replies[0] and "a"*10 not in q2.message.replies[0]
+        assert not q3.message.replies
+        foreign=Query("a"*10+":cancel")
+        await ns["click"](update(202,query=foreign),SimpleNamespace())
+        assert job1["stage"]=="review" and job2["stage"]=="quote" and not foreign.message.replies
+        foreign_help=Query("a"*10+":help")
+        await ns["click"](update(202,query=foreign_help),SimpleNamespace())
+        assert not foreign_help.message.replies
+        own=Query("b"*10+":cancel")
+        await ns["click"](update(202,query=own),SimpleNamespace())
+        assert job2["stage"]=="cancelled" and job1["stage"]=="review"
+        job1["stage"]="busy"
+        assert ns["busy_other"](202) and not ns["busy_other"](101)
+        busy=Query("translate")
+        await ns["click"](update(202,query=busy),SimpleNamespace())
+        assert busy.message.replies and ns["active"][202] is job2
+    asyncio.run(test_accounts())
+print("OWNER_ALLOWLIST_ACCOUNT_ISOLATION_AND_MIGRATION_PASS")
