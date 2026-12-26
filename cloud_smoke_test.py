@@ -278,7 +278,7 @@ with tempfile.TemporaryDirectory() as d:
         assert len(out)>=1 and all(p.get_text().strip() for p in out)
 
 # Crowded figure: a failed inline label must not discard successfully placed
-# labels or replace the diagram with an unanchored bottom list.
+# labels. Stripe-filled art needs the approved numbered key, not arrows over ink.
 with pdf.open() as doc:
     page=doc.new_page(width=400,height=300)
     # Alternating stripes rule out painting over an occupied region.
@@ -288,7 +288,8 @@ with pdf.open() as doc:
     labels=[{"text":"التسمية الأولى","box":[100,100,350,200]},
             {"text":"التسمية الثانية","box":[600,650,850,750]}]
     translated=pdf.Pixmap(_localized_crop(pix,json.dumps(labels,ensure_ascii=False)))
-    assert translated.width>pix.width and translated.height>=pix.height
+    assert translated.width==pix.width and translated.height>pix.height
+    assert translated.samples[:len(pix.samples)]==pix.samples  # no arrow or badge destroys original stripes
 
 # Source color, size, bold and italic must survive actual Arabic PDF rendering.
 from unicodedata import normalize
@@ -2286,3 +2287,89 @@ with tempfile.TemporaryDirectory() as d, pdf.open() as doc:
         assert any(p.get_images() for p in result)
         assert any("scientific figure" in p.get_text() for p in result)
 print("LARGE_SOURCE_LABEL_DISTINCT_TARGET_AND_SCOPED_IMAGE_PREFLIGHT_PASS")
+
+
+# Paid-service quality gate: actual MuPDF rendering must retain scientific
+# glyphs including superscript plus, not merely preserve the response string.
+from pdf_preservation import _render_quality, _preserve_locant, _LIST_START, _translation_complete, _paired_continuation, TranslationCheck
+from arabic_style import styled_paragraph, font_css
+from html_translation import _dedupe_figure_labels, _segment_crosses
+assert _LIST_START.match("3- dehalogenation")
+assert not _LIST_START.match("2-Hexene")
+assert _preserve_locant("2-Hexene","٢. هكسين")=="2-هكسين"
+assert _preserve_locant("1,4-Hexadiene","١،٤. هكسادايين")=="1,4-هكسادايين"
+assert not _translation_complete("الترجمة □","Normal words")
+assert _translation_complete("الترجمة □","Check □")
+with pdf.open() as source, pdf.open() as output:
+    source.new_page(width=595,height=842).insert_text((30,50),"Source formula")
+    page=output.new_page(width=595,height=842)
+    archive=pdf.Archive()
+    science="شحنة ⁺Br و CH₂=CH₂ ⇒ α، فاصلة , ونقطة . و ± × ÷ ∫ ∑ ∞ ≤ ≥"
+    html=styled_paragraph(science,(0,14,False,False,False,0),[])
+    spare,_=page.insert_htmlbox(pdf.Rect(40,40,555,140),html,css=font_css(archive),archive=archive,scale_low=1)
+    assert spare>=0
+    rendered=page.get_text()
+    assert all(c in rendered for c in "⁺₂⇒α,.;" if c!=";"),repr(rendered)
+    assert "⁺Br" in rendered.replace("\u200e","").replace("\n",""),repr(rendered)
+    assert not any(c[1]==0 for span in page.get_texttrace() for c in span["chars"] if c[0] not in (8206,8207))
+    output.new_page(width=595,height=842)
+    _render_quality(output,source,set())
+    assert len(output)==1
+    output.new_page(width=595,height=842)
+    _render_quality(output,source,{1})
+    assert len(output)==2
+    # A genuine .notdef in a known font must be caught, not silently sent.
+    broken=output[0]
+    broken.insert_text((30,200),"x",fontname="helv")
+    original_trace=pdf.Page.get_texttrace
+    def injected_trace(p,*args,**kwargs):
+        traces=original_trace(p,*args,**kwargs)
+        if p.parent is output and p.number==0:
+            traces.append({"font":"TestMissingGlyph","chars":[(65533,0,(10,10),(10,10,15,15))]})
+        return traces
+    pdf.Page.get_texttrace=injected_trace
+    try:
+        try:
+            _render_quality(output,source,{1})
+            raise AssertionError("missing glyph accepted")
+        except TranslationCheck as error:
+            assert str(error)=="pdf_glyph_missing" and error.pages==(1,)
+    finally:
+        pdf.Page.get_texttrace=original_trace
+assert _segment_crosses(pdf.Point(0,0),pdf.Point(10,10),pdf.Point(0,10),pdf.Point(10,0))
+assert not _segment_crosses(pdf.Point(0,0),pdf.Point(10,0),pdf.Point(0,10),pdf.Point(10,10))
+with pdf.open() as doc:
+    p=doc.new_page(width=300,height=200)
+    p.insert_text((40,40),"Label")
+    pix=p.get_pixmap()
+    labels=[{"text":"تسمية","box":[100,100,300,250]},
+            {"text":"تسمية","box":[105,102,305,250]},
+            {"text":"تسمية","box":[600,100,800,250]}]
+    assert len(_dedupe_figure_labels(labels,pix))==2
+print("PAID_QUALITY_GLYPH_LOCANT_BLANK_AND_LABEL_DEDUP_PASS")
+
+
+from pdf_preservation import _detached_source_art
+from html_translation import _verify_source_pixels
+with pdf.open() as original, pdf.open() as canvas:
+    p=original.new_page(width=595,height=842)
+    p.insert_text((45,80),"First complete paragraph.")
+    p.insert_text((45,420),"Second complete paragraph.")
+    # Standalone unframed connected molecular drawing.
+    p.draw_line(pdf.Point(150,160),pdf.Point(230,210),color=(0,0,0),width=2)
+    p.draw_line(pdf.Point(230,210),pdf.Point(310,160),color=(0,0,0),width=2)
+    p.draw_line(pdf.Point(310,160),pdf.Point(380,210),color=(0,0,0),width=2)
+    _,bands,_=_document_layout(p)
+    graphics=_detached_source_art(p,bands,[])
+    assert len(graphics)==1 and graphics[0].contains(pdf.Rect(150,160,380,210))
+    pix=p.get_pixmap(clip=graphics[0],alpha=False)
+    q=canvas.new_page(width=pix.width,height=pix.height)
+    q.insert_image(q.rect,pixmap=pix)
+    _verify_source_pixels(q,pix)
+    q.draw_rect(pdf.Rect(50,0,70,40),fill=(1,1,1),color=None)
+    try:
+        _verify_source_pixels(q,pix)
+        raise AssertionError("erased portion of original graphic passed")
+    except ValueError as exc:
+        assert "visual content changed" in str(exc)
+print("DETACHED_SOURCE_GRAPHIC_AND_VISUAL_PIXEL_GUARD_PASS")
