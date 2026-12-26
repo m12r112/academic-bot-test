@@ -135,7 +135,7 @@ with tempfile.TemporaryDirectory() as d:
     ns={"ROOT":d,"DATA":d,"pdf":pdf,"json":json,"re":re,"base64":base64,"time":time,
         "os":SimpleNamespace(environ={"GEMINI_TRANSLATION_MODEL":"gemini-helium","GEMINI_API_KEY":"synthetic"}),
         "genai":local_genai,"reserve":lambda *a:None,"limits_file":lambda *a:(),
-        "call_with_service_retry":lambda fn:fn(),"register_429":lambda *a:None,
+        "call_with_service_retry":lambda fn,**kw:fn(),"register_429":lambda *a:None,
         "record_usage":record_usage,"model_result":lambda a,b:{"status":a.status,"codes":[],"max_output_tokens":b}}
     ns["csv"]=csv
     exec(compile(ast.Module(body=[funcs["document_response_schema"], funcs["model_request"],
@@ -556,7 +556,7 @@ with tempfile.TemporaryDirectory() as d:
     ns={"ROOT":d,"DATA":d,"pdf":pdf,"json":json,"re":re,"base64":base64,"time":time,
         "os":SimpleNamespace(environ={"GEMINI_OCR_MODEL":"gemini-helium","GEMINI_API_KEY":"synthetic"}),
         "genai":SimpleNamespace(Client=OcrClient,types=SimpleNamespace(HttpOptions=lambda **k:k,HttpRetryOptions=lambda **k:k)),
-        "reserve":lambda *a:None,"limits_file":lambda *a:(),"call_with_service_retry":lambda fn:fn(),
+        "reserve":lambda *a:None,"limits_file":lambda *a:(),"call_with_service_retry":lambda fn,**kw:fn(),
         "register_429":lambda *a:None,"record_usage":lambda *a,**kw:None,
         "model_result":lambda a,b:{"status":a.status,"codes":[],"max_output_tokens":b}}
     exec(compile(ast.Module(body=[funcs["model_request"]],type_ignores=[]),"ocr-provider-smoke","exec"),ns)
@@ -587,7 +587,7 @@ with tempfile.TemporaryDirectory() as d:
     ns={"ROOT":d,"DATA":d,"pdf":pdf,"json":json,"re":re,"base64":base64,"time":time,
         "os":SimpleNamespace(environ={"GEMINI_OCR_MODEL":"gemini-helium","GEMINI_API_KEY":"synthetic"}),
         "genai":SimpleNamespace(Client=CutClient,types=SimpleNamespace(HttpOptions=lambda **k:k,HttpRetryOptions=lambda **k:k)),
-        "reserve":lambda *a:None,"limits_file":lambda *a:(),"call_with_service_retry":lambda fn:fn(),
+        "reserve":lambda *a:None,"limits_file":lambda *a:(),"call_with_service_retry":lambda fn,**kw:fn(),
         "register_429":lambda *a:None,"record_usage":lambda *a,**kw:None,
         "model_result":lambda a,b:{"status":a.status,"codes":["MAX_OUTPUT_TOKENS"],"max_output_tokens":b}}
     selected=[n for n in bot_tree.body if isinstance(n,(ast.FunctionDef,ast.ClassDef)) and n.name in {"ModelIncomplete","model_request","fetch_ocr_pages"}]
@@ -958,7 +958,7 @@ with tempfile.TemporaryDirectory() as d:
     ns={"ROOT":d,"DATA":d,"pdf":pdf,"json":json,"re":re,"base64":base64,"time":time,
         "os":SimpleNamespace(environ={"GEMINI_TRANSLATION_MODEL":"gemini-helium","GEMINI_API_KEY":"synthetic"}),
         "genai":SimpleNamespace(Client=MockSlideClient,types=SimpleNamespace(HttpOptions=lambda **k:k,HttpRetryOptions=lambda **k:k)),
-        "reserve":lambda *a:None,"limits_file":lambda *a:(),"call_with_service_retry":lambda fn:fn(),
+        "reserve":lambda *a:None,"limits_file":lambda *a:(),"call_with_service_retry":lambda fn,**kw:fn(),
         "register_429":lambda *a:None,"record_usage":lambda *a,**kw:None,
         "model_result":lambda a,b:{"status":a.status,"codes":[],"max_output_tokens":b}}
     exec(compile(ast.Module(body=[funcs["model_request"]],type_ignores=[]),"slide-request-smoke","exec"),ns)
@@ -1214,7 +1214,7 @@ with pdf.open() as doc:
     finally:sb.erase_text=old
 print("SLIDE_FLAT_CARD_SAFE_LOCAL_RESCUE_PASS")
 
-# Initial uncertain geometry triggers only one targeted automatic repair.
+# Persistent unsafe geometry stops after three scoped automatic repairs.
 with tempfile.TemporaryDirectory() as d:
     d=Path(d);src=d/"source.pdf"
     with pdf.open() as doc:
@@ -1237,7 +1237,85 @@ with tempfile.TemporaryDirectory() as d:
         try:list(ns["perform_slide_translation"](job))
         except SlideCopyCheck as e:assert e.slide_failures=={2:"slide_mask_uncertain_b1"}
         else:raise AssertionError("unmaskable slide must not be delivered")
-        assert calls==[(),(2,)] and not (d/"translation-html.pdf").exists()
+        assert calls==[(),(2,),(2,),(2,)] and not (d/"translation-html.pdf").exists()
         assert (d/"slide-copy-response.json").exists()
     finally:sb._render_arabic=old
 print("SLIDE_AUTOMATIC_SCOPED_REPAIR_NO_UNSAFE_OUTPUT_PASS")
+
+# Actual recovery path: 503 on a targeted repair, then a second rejection,
+# then success, all in one job without any user input. Keep original pages.
+from gemini_service import call_with_service_retry as retry_google, GeminiUnavailable as RetryUnavailable
+class Fake503(Exception):
+    code=503
+class Fake429(Exception):
+    code=429
+waits=[]; attempts=[]
+def provider():
+    attempts.append(1)
+    if len(attempts)<4:raise Fake503()
+    return "ok"
+assert retry_google(provider,sleep=waits.append,max_attempts=4,max_wait=180)=="ok"
+assert waits==[30,60,120] and len(attempts)==4
+for error in (Fake429(),__import__("httpx").ReadTimeout("test")):
+    waits=[]; attempts=[]
+    def failing():
+        attempts.append(1)
+        raise error
+    try:retry_google(failing,sleep=waits.append,max_attempts=4,max_wait=180)
+    except type(error):pass
+    else:raise AssertionError("unsafe replay")
+    assert len(attempts)==1 and not waits
+waits=[]; attempts=[]
+def unavailable():
+    attempts.append(1)
+    raise Fake503()
+try:retry_google(unavailable,sleep=waits.append,max_attempts=4,max_wait=180)
+except RetryUnavailable:pass
+else:raise AssertionError("503 retry bound")
+assert len(attempts)==4 and waits==[30,60,120]
+
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d); src=d/"source.pdf"
+    with pdf.open() as doc:
+        for i in (1,2,3):doc.new_page(width=960,height=540).insert_text((150,100),"Hello slide",fontsize=24)
+        doc.save(src)
+    calls=[]; renders=[]; waits=[]
+    row={"original":"Hello slide","arabic":"مرحباً بالسلايد","box":[152,125,330,205],"color":"#000000","font_size":40}
+    payload={i:{"page":i,"blocks":[row]} for i in (1,2,3)}
+    old_render=sb.render_slide_pairs
+    def render(source,temporary,pages):
+        renders.append(tuple(sorted(pages)))
+        if len(renders)==1:raise SlideCopyCheck({2:"slide_mask_uncertain_b1",3:"slide_geometry_missing_b1"})
+        if len(renders)==2:raise SlideCopyCheck({3:"slide_geometry_missing_b1"})
+        return old_render(source,temporary,pages)
+    def request(j,contents,mode,count,**kw):
+        scope=kw.get("repair_pages",())
+        def send():
+            calls.append(scope)
+            if len(calls)==2:raise Fake503()
+            return json.dumps({"pages":[payload[i] for i in scope or (1,2,3)]},ensure_ascii=False)
+        return retry_google(send,sleep=waits.append,max_attempts=4,max_wait=180)
+    try:
+        sb.render_slide_pairs=render
+        ns={"pdf":pdf,"json":json,"hashlib":hashlib,"model_request":request}
+        exec(compile(ast.Module(body=[funcs["perform_slide_translation"]],type_ignores=[]),"slide-auto-resume","exec"),ns)
+        job={"id":"automatic","mode":"translate","slide_copy":True,"pages":(3,[]),"dir":d,"file":src}
+        sent=[]
+        class DeliveryBot:
+            async def send_message(self,chat,text,**kw):return None
+            async def send_document(self,chat,file,**kw):sent.append((file,kw))
+        ns.update({"asyncio":asyncio,"TelegramError":type("FakeTelegramError",(Exception,),{}),
+                   "persist":lambda *a:None,"nnext":lambda gen:next(gen,False),
+                   "perform_translation":lambda j,suffix:ns["perform_slide_translation"](j),
+                   "token_report":lambda *a,**kw:"TOKEN_REPORT","keyboard":lambda rows,j:rows})
+        exec(compile(ast.Module(body=[funcs["process"]],type_ignores=[]),"slide-delivery","exec"),ns)
+        job["chat"]=1
+        asyncio.run(ns["process"](DeliveryBot(),job,"translate",suffix="pdf"))
+        assert job["stage"]=="done" and len(sent)==1 and sent[0][1]["caption"]=="TOKEN_REPORT"
+        assert calls==[(),(2,3),(2,3),(3,)] and waits==[30]
+        assert not (d/"slide-copy-failure.json").exists()
+        assert "slide_pending_failures" not in job
+        with pdf.open(d/"translation-html.pdf") as out:assert len(out)==6
+        assert list(ns["perform_slide_translation"](job))==[3] and len(calls)==4
+    finally:sb.render_slide_pairs=old_render
+print("SLIDE_AUTO_RECOVERY_503_AND_SHRINKING_SCOPE_PASS")
