@@ -1465,3 +1465,106 @@ with tempfile.TemporaryDirectory() as d:
         assert (d/"slide-copy-response.json").exists()
     finally:sb.render_slide_pairs=old
 print("SLIDE_LOCAL_TEXT_INTEGRITY_NO_PROVIDER_REPLAY_PASS")
+
+# Native source IDs describe a particular dict extraction, not the independent
+# word extractor's block indexes. A numbering mismatch must not hide text.
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d);src=d/"native.pdf"
+    with pdf.open() as doc:
+        page=doc.new_page(width=720,height=540)
+        page.insert_text((30,90),"Kidney function",fontsize=22)
+        page.insert_text((30,150),"Kidney blood flow",fontsize=22)
+        doc.save(src)
+    with pdf.open(src) as doc:
+        page=doc[0];plan=sb.native_plan(page)
+        blocks=[]
+        for e,a in zip(plan,("وظيفة الكلية","تدفق الدم الكلوي")):
+            base=e["fragments"][0]["style"]
+            blocks.append({**base,"source_id":e["source_id"],"original":e["original"],"arabic":a,
+                           "box":e["box"],"font_size":base["size"]*1000/540,"runs":[]})
+        real_words=sb.native_words
+        native=real_words(page)
+        rows=sb._layout_blocks(page,{"blocks":blocks})
+        shifted=[(word,r,(ids[0]+100,ids[1]+10),conf) for word,r,ids,conf in native]
+        located,used=sb._guided_native_locations(page,rows,shifted,{e["source_id"]:e for e in plan})
+        assert len(used)==len(native) and all(regions for _,_,regions in located)
+        # A text item not in the trusted guide remains rejected and identified.
+        bad=shifted+[("invented",pdf.Rect(300,300,360,320),(999,999),100)]
+        try:sb._guided_native_locations(page,rows,bad,{e["source_id"]:e for e in plan})
+        except sb.NativeTextMissing as exc:
+            assert str(exc)=="slide_native_mapping_local" and exc.word=="invented"
+        else:raise AssertionError("unmapped word accepted")
+        try:
+            sb.native_words=lambda page: [(word,r,(ids[0]+100,ids[1]+10),conf)
+                                        for word,r,ids,conf in real_words(page)]
+            with pdf.open() as out:
+                assert sb._render_arabic(page,out,{"blocks":blocks})
+                assert "Kidney" not in out[0].get_text()
+        finally:sb.native_words=real_words
+print("SLIDE_NATIVE_SOURCE_WORD_GEOMETRY_ID_MISMATCH_PASS")
+
+# A local deterministic error holds the entire job; an exhausted order cannot
+# obtain another set of correction calls by pressing Retry.
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d);src=d/"source.pdf"
+    with pdf.open() as doc:
+        for _ in range(2):doc.new_page(width=720,height=540).insert_text((25,80),"Text")
+        doc.save(src)
+    calls=[];old=sb.render_slide_pairs
+    def request(j,contents,mode,count,**kw):
+        calls.append(kw.get("repair_pages",()))
+        return '{"pages":[{"page":1,"blocks":[]},{"page":2,"blocks":[]}]}'
+    ns={"pdf":pdf,"json":json,"hashlib":hashlib,"model_request":request}
+    exec(compile(ast.Module(body=[funcs["perform_slide_translation"]],type_ignores=[]),"slide-budget","exec"),ns)
+    def run(job,expected):
+        try:list(ns["perform_slide_translation"](job))
+        except SlideCopyCheck as e:assert e.slide_failures==expected
+        else:raise AssertionError("unsafe PDF must not be delivered")
+    try:
+        job={"id":"budget","mode":"translate","slide_copy":True,"pages":(2,[]),"dir":d,"file":src}
+        mixed={1:"slide_native_mapping_local",2:"slide_text_fit_b1"}
+        sb.render_slide_pairs=lambda *a,**k: (_ for _ in ()).throw(SlideCopyCheck(mixed))
+        run(job,mixed)
+        assert calls==[()] and job["slide_stop_reason"]=="local"
+        # Once the local defect is fixed, only three scoped attempts are allowed.
+        remaining={2:"slide_text_fit_b1"}
+        sb.render_slide_pairs=lambda *a,**k: (_ for _ in ()).throw(SlideCopyCheck(remaining))
+        run(job,remaining)
+        assert calls==[(),(2,),(2,),(2,)] and job["slide_stop_reason"]=="budget"
+        run(job,remaining)
+        assert calls==[(),(2,),(2,),(2,)]
+        assert json.loads((d/"slide-copy-response.json").read_text())["repair_attempts"]==3
+        assert not (d/"translation-html.pdf").exists()
+    finally:sb.render_slide_pairs=old
+print("SLIDE_LOCAL_HOLD_AND_PERSISTED_CORRECTION_BUDGET_PASS")
+
+# The actual Telegram failure path holds the order for support and offers
+# no retry button that could trigger another paid correction.
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d); messages=[]; persisted=[]
+    class DeliveryBot:
+        async def send_message(self,chat,text,**kw):
+            messages.append((text,kw));return None
+    def local_failure(j,suffix):
+        j["slide_stop_reason"]="local"
+        j["failure_phase"]="pdf_render"
+        raise SlideCopyCheck({1:"slide_native_mapping_local"},{1:"erythropoietin"})
+        yield
+    class OtherFailure(Exception):pass
+    ns={"asyncio":asyncio,"time":time,"TelegramError":OtherFailure,
+        "BackgroundPending":OtherFailure,"BackgroundStopped":OtherFailure,
+        "QuotaWait":OtherFailure,"GeminiUnavailable":OtherFailure,"PilotFailure":OtherFailure,
+        "NEEDS_REVIEW":"review","persist":lambda j,state:persisted.append(state),
+        "nnext":lambda gen:next(gen,False),"perform_translation":local_failure,
+        "save_job_failure":lambda j,e:{"phase":"pdf_render","http":None,"error_types":[]},
+        "transport_failure":lambda e:None,"error_code":lambda e:None,
+        "slide_owner_diagnostic":lambda e,chat:"\n"+e.slide_diagnostics[1],
+        "token_report":lambda *a,**kw:"TOKEN_REPORT","keyboard":lambda rows,j:rows}
+    exec(compile(ast.Module(body=[funcs["process"]],type_ignores=[]),"slide-local-support","exec"),ns)
+    job={"id":"hold","mode":"translate","slide_copy":True,"pages":(2,[]),"dir":d,"chat":1}
+    asyncio.run(ns["process"](DeliveryBot(),job,"translate",suffix="pdf"))
+    assert job["stage"]=="support_review" and persisted[-1]=="review"
+    notice,opts=messages[-1]
+    assert "erythropoietin" in notice and "slide_native_mapping_local" in notice
+    assert opts["reply_markup"]==[[("الدعم لهذا الطلب","help")]]
+print("SLIDE_LOCAL_FAILURE_SUPPORT_NO_RETRY_BUTTON_PASS")
