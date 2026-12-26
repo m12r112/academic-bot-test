@@ -1845,6 +1845,7 @@ with tempfile.TemporaryDirectory() as d:
     assert {int(k) for k,p in retained.items() if p["text"]}==set(range(1,37))-{9,13}
     assert list(ns["perform_translation"](job,"pdf"))==[36]
     assert calls==[None,missing,(9,13),(9,13)],calls
+    assert len(list(d.glob("translation-elements-repair-*.json")))==3
     assert (d/"translation-html.pdf").is_file() and not (d/"translation-elements.json").exists()
 print("A4_REPAIR_RETAINS_34_OF_36_PAGES_PASS")
 
@@ -1927,3 +1928,81 @@ with tempfile.TemporaryDirectory() as d:
         assert _check_sections([m[2] for m in SECTION.finditer(negative.html())],doc)
         assert MixedElementState.parse('{"pages":{"1":{"text":{"1":"ترجمة"},"figures":{}},"2":{"text":',partial=True).keys()=={"1"}
 print("MIXED_LAYERED_FIGURES_ELEMENT_REPAIR_PASS")
+
+
+# Scientific symbols must not be requested as Arabic and must keep the
+# pre-existing paragraph IDs. A model's echo of prose still fails validation.
+from pdf_preservation import _scientific_verbatim, _verbatim_source, MixedElementState
+notation=[
+    "HC CH C C", "C C C C", "H OHOH",
+    "R C=CR > R C=CHR > R C=CH , RCH=CHR > RCH=CH > CH =CH",
+    "R 2 C=CR 2 > R 2 C=CHR > R 2 C=CH 2 , RCH=CHR > RCH=CH 2 > CH 2 =CH 2",
+    "\uf064","H R B H","C C C C","R R \uf064 R X R X",
+    "25 mol/L","10 µm","5 kg/m³","120 mmHg","PV = nRT","E = mc²","A ⇒ B",
+    "CH3COOH","H2SO4 + 2NaOH ⇒ Na2SO4 + 2H2O","https://doi.org/10.1000/x"]
+for value in notation:
+    assert _verbatim_source(value),repr(value)
+for value in ("BONE","HEAT","ACID","MASS","WATER","AIM","TIP","DNA","EDTA","ATP","NO",
+              "INTRODUCTION","Ethanol","The cell is large.","of the DNA","α-helix",
+              "HR","AI","OK","LAW","TAX","CASE","VAT","CPU","RAM","MRI","FIBRES","BLOOD",
+              "HEAT 10","WATER + ACID","TIP P","TIP 20","2. BONE"):
+    assert not _verbatim_source(value),repr(value)
+print("NINE_SCIENTIFIC_ELEMENTS_AND_PROSE_NEGATIVES_PASS")
+
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    source=d/"original.pdf"
+    prepared=d/"prepared.pdf"
+    lines=["PV = nRT","C C C C","H OHOH","25 mol/L","HEAT","WATER","DNA","EDTA",
+           "The laboratory technician measures temperature in every sample and records the change carefully."]
+    with pdf.open() as doc:
+        page=doc.new_page(width=595,height=842)
+        for n,line in enumerate(lines):
+            page.insert_text((72,80+n*70),line,fontsize=11)
+        doc.set_metadata({"keywords":"academic-ocr-rebuilt:2"})
+        doc.save(prepared)
+        state=MixedElementState(doc)
+        blocks=_document_blocks(doc[0])
+        indices={text.strip():str(i) for i,(_,_,text) in enumerate(blocks,1)}
+        assert set(lines)==set(indices),indices
+        expected=state.expected["1"]["text"]
+        assert set(expected)=={indices[v] for v in lines[4:]},expected
+        prompt=document_translation_prompt(doc)
+        index=json.JSONDecoder().raw_decode(prompt.split("Source page 1 (paragraph ID to original text): ",1)[1])[0]
+        assert set(index)==set(expected),index
+        invalid={indices["HEAT"]:"",indices["DNA"]:"DNA",indices["EDTA"]:"[[KEEP]]",indices[lines[-1]]:"أ"}
+        state.ingest(json.dumps({"pages":{"1":{"text":invalid,"figures":{}}}}))
+        reasons=state.missing_reasons()["1"]["text"]
+        assert reasons[indices["HEAT"]]=="empty"
+        assert reasons[indices["WATER"]]=="missing_key"
+        assert reasons[indices["DNA"]]=="no_arabic" and reasons[indices["EDTA"]]=="no_arabic"
+        assert reasons[indices[lines[-1]]]=="short_arabic"
+        assert _check_sections([m[2] for m in SECTION.finditer(state.html())],doc)==(1,)
+        translated={indices[line]:ar for line,ar in zip(lines[4:],
+             ["الحرارة","الماء","الحمض النووي (DNA)","حمض الإيثيلين ثنائي الأمين رباعي الأسيتيك (EDTA)",
+              "يقيس فني المختبر درجة الحرارة في كل عينة ويسجل التغير بعناية."])}
+        state.ingest(json.dumps({"pages":{"1":{"text":translated,"figures":{}}}},ensure_ascii=False))
+        assert not state.missing()
+        assert _check_sections([m[2] for m in SECTION.finditer(state.html())],doc)==()
+        # A returned KEEP marker or missing prose remains invalid in the
+        # normal HTML conversion too, not just in the mixed state.
+        unsafe=document_reply_html(json.dumps({"pages":{"1":{"text":invalid,"figures":{}}}}),doc)
+        assert _check_sections([m[2] for m in SECTION.finditer(unsafe)],doc)==(1,)
+        # A saved completed set of Arabic prose, without scientific IDs,
+        # must resume locally and deliver without another model request.
+        (d/"translation-elements.json").write_text(json.dumps({
+            "version":1,"fingerprint":hashlib.sha256(prepared.read_bytes()).hexdigest(),
+            "response":state.raw()},ensure_ascii=False),encoding="utf-8")
+    source.write_bytes(prepared.read_bytes())
+    job={"id":"scientific","mode":"translate","pages":(1,[0]),"dir":d,"file":source}
+    def forbidden_request(*a,**kw):raise AssertionError("verified source notation must not cause a provider retry")
+    ns={"json":json,"re":re,"pdf":pdf,"hashlib":hashlib,"model_request":forbidden_request}
+    exec(compile(ast.Module(body=[funcs["perform_mixed_element_translation"],funcs["perform_translation"]],
+                            type_ignores=[]),"scientific-resume","exec"),ns)
+    assert list(ns["perform_translation"](job,"pdf"))==[1]
+    with pdf.open(d/"translation-html.pdf") as output:
+        joined=" ".join(p.get_text() for p in output)
+        for v in lines[:4]:
+            assert v in joined,v
+        assert re.search(r"[\u0621-\u064a]",joined)
+print("SCIENTIFIC_KEEP_LOCAL_RESUME_FINAL_PDF_AND_REJECTION_DETAILS_PASS")
