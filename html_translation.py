@@ -393,7 +393,7 @@ def _figure_glyph_check(page):
            if c[0] not in (9,10,13,32,8204,8205,8206,8207)):
         raise ValueError("unrendered figure label glyph")
 
-def _numbered_figure_key(panel,pixels,unresolved,occupied,archive,css_font):
+def _numbered_figure_key(panel,pixels,unresolved,occupied,archive,css_font,*,mark=True):
     """No crossing arrows: keep source intact and match each Arabic entry to
     its actual source-label crop. Place numbers beside anchors only in flat,
     empty space; the crop in the key identifies even an overcrowded anchor."""
@@ -411,10 +411,10 @@ def _numbered_figure_key(panel,pixels,unresolved,occupied,archive,css_font):
         crop=panel[0].get_pixmap(clip=r,alpha=False)
         crop_w=min(key_w*.38,max(42,crop.width))
         crop_h=min(100,crop_w*crop.height/max(1,crop.width))
-        more,filled=pdf.Story(html,user_css=css,archive=archive).place(pdf.Rect(0,0,key_w-crop_w-65,2000))
+        more,filled=pdf.Story(html,user_css=css,archive=archive).place(pdf.Rect(0,0,key_w-crop_w-60,2000))
         if more:
             raise ValueError("figure key label cannot fit")
-        depth=max(side+8,crop_h+8,filled[3]+8)
+        depth=max(side+8,crop_h+8,filled[3]+size*1.5+12)
         entries.append((n,r,crop,crop_w,crop_h,html,css,depth))
     H=h+18+sum(row[-1] for row in entries)
     with pdf.open() as result:
@@ -424,7 +424,7 @@ def _numbered_figure_key(panel,pixels,unresolved,occupied,archive,css_font):
         for n,r,crop,cw,ch,html,css,depth in entries:
             # Small numbered badge is attached only to confidently blank
             # pixels outside the anchor. Never paint over a bond or glyph.
-            for x0,y0 in ((r.x1+3,r.y0),(r.x0-side-3,r.y0),(r.x0,r.y0-side-3),(r.x0,r.y1+3)):
+            for x0,y0 in (((r.x1+3,r.y0),(r.x0-side-3,r.y0),(r.x0,r.y0-side-3),(r.x0,r.y1+3)) if mark else ()):
                 box=pdf.Rect(x0,y0,x0+side,y0+side)
                 if not pdf.Rect(0,0,w,h).contains(box) or any(box.intersects(v) for v in occupied):
                     continue
@@ -465,7 +465,56 @@ def _verify_source_pixels(page,pixels,allowed=()):
         raise ValueError("figure source visual content changed")
 
 
+class FigureLabelError(ValueError):
+    """Stable, non-content diagnostic for a rejected label."""
+    def __init__(self, code):
+        self.code=code
+        super().__init__(code)
+
+
+def figure_label_reason(error):
+    if isinstance(error,FigureLabelError):
+        return error.code
+    return "label_layout"
+
+
 def _localized_crop(pixels, raw):
+    """Validate translations, then exhaust safe local presentation choices."""
+    from arabic_style import font_css, unsupported_glyphs
+    labels=json.loads(raw)
+    if not isinstance(labels,list) or not 1<=len(labels)<=40:
+        raise FigureLabelError("invalid_labels")
+    for label in labels:
+        text=label.get("text") if isinstance(label,dict) else None
+        if not isinstance(text,str) or len(text)>220 or not re.search(r"[\u0621-\u064a]",text):
+            raise FigureLabelError("invalid_label_text")
+        bad=unsupported_glyphs(text)
+        if bad:
+            raise FigureLabelError("label_unsupported_glyph_"+",".join(f"U+{c:04X}" for c in bad))
+        if any(c in text for c in ("\ufffd","\x00","□")):
+            raise FigureLabelError("label_invalid_symbol")
+        _figure_box(label.get("box"),pixels,anchor=True)
+    validated=_dedupe_figure_labels(labels,pixels)
+    try:
+        return _localized_crop_impl(pixels,json.dumps([v[0] for v in validated],ensure_ascii=False))
+    except (ValueError,RuntimeError):
+        # The translations and source anchors are valid. An unsuccessful
+        # direct placement/arrow/pixel check must not cause a paid model retry.
+        # Rebuild from pristine source, without drawing on a single pixel
+        # of the original, using the already accepted numbered crop key.
+        with pdf.open() as panel:
+            page=panel.new_page(width=pixels.width,height=pixels.height)
+            page.insert_image(page.rect,pixmap=pixels)
+            _verify_source_pixels(page,pixels)
+            archive=pdf.Archive()
+            try:
+                return _numbered_figure_key(panel,pixels,[(v[1],v[0]["text"]) for v in validated],
+                                            [],archive,font_css(archive),mark=False)
+            except (ValueError,RuntimeError) as exc:
+                raise FigureLabelError("label_local_key_failed") from exc
+
+
+def _localized_crop_impl(pixels, raw):
     """Add smaller Arabic to empty space on any of the 4 sides around each label."""
     from arabic_style import font_css, science_markup, unsupported_glyphs
     labels=json.loads(raw)
