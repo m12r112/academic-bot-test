@@ -66,3 +66,26 @@ def call_with_service_retry(send_once,sleep=time.sleep,*,max_attempts=2,max_wait
                 raise
         # Reapply provider/local pacing for every attempt.
         sleep(delay)
+
+
+class ProcessingCancelled(Exception):
+    """Cooperative stop; a running synchronous API call is not replayed."""
+
+
+def stop_requested(job):
+    event=job.get("stop_event")
+    return event is not None and event.is_set()
+
+
+def check_cancelled(job):
+    if stop_requested(job):
+        raise ProcessingCancelled("processing cancelled")
+
+
+def job_sleep(job,seconds):
+    event=job.get("stop_event")
+    if event is None:
+        time.sleep(seconds)
+    else:
+        event.wait(seconds)
+        check_cancelled(job)
