@@ -33,6 +33,11 @@ class SlideCopyCheck(PilotFailure):
         self.pages=tuple(sorted(self.slide_failures))
         super().__init__("slide_copy_check")
 
+class NativeTextMissing(ValueError):
+    def __init__(self,word,local=False):
+        self.word=" ".join(str(word).split())[:100]
+        super().__init__("slide_native_mapping_local" if local else "slide_native_text_missing")
+
 def slide_schema():
     def obj(p,required=()):
         return {"type":"object","properties":p,"required":list(required),"additionalProperties":False}
@@ -608,7 +613,7 @@ def _erase_measured_region(image,page,region,neighbors,colors,block):
 def _compact(text):
     return "".join(c for c in normalize("NFKC",text) if c.isalnum())
 
-def _native_coverage(page, blocks):
+def _native_coverage(page, blocks, *, local=False):
     # Native-source text is checkable. On pure scans the visual transcription
     # remains Gemini's responsibility; do not invent a local OCR engine.
     for word in page.get_text("words"):
@@ -621,7 +626,7 @@ def _native_coverage(page, blocks):
         if r.is_empty:
             continue
         if not any((r&(b+pdf.Rect(-3,-3,3,3))).get_area()>=.38*r.get_area() for b,_ in blocks):
-            raise ValueError("slide_native_text_missing")
+            raise NativeTextMissing(t,local=local)
 
 def _layout_blocks(page,payload):
     result=[]
@@ -888,6 +893,54 @@ def _text_story(b,size,archive):
     html='<div dir="rtl" style="'+style+';text-align:'+align+';margin:0;padding:0">'+body+"</div>"
     return pdf.Story(html,user_css=font_css(archive)+"\nbody,div {margin:0;padding:0;line-height:1.05}",archive=archive)
 
+def _guided_native_locations(page,rows,detected,plan):
+    """Match actual PDF words to trusted source lines, even if text extraction IDs differ."""
+    blocks={b["number"]:b for b in page.get_text("dict",flags=pdf.TEXTFLAGS_DICT & ~pdf.TEXT_PRESERVE_IMAGES)["blocks"]
+            if b.get("lines")}
+    entries=[]
+    for rect,b in rows:
+        entry=plan[b["source_id"]]
+        block=blocks.get(entry["pdf_block"],{})
+        wanted=entry.get("pdf_lines")
+        lines=[]
+        for n,line in enumerate(block.get("lines",[])):
+            if wanted is not None and n not in wanted:
+                continue
+            value=normalize("NFKC","".join(s["text"] for s in line["spans"]))
+            # PDF span boundaries may occur inside a word; use both forms.
+            terms=set(words(value))|set(words(normalize("NFKC"," ".join(s["text"] for s in line["spans"]))))
+            compact="".join(words(value))
+            lines.append((n,pdf.Rect(line["bbox"]),terms,compact))
+        entries.append((rect,b,entry["pdf_block"],lines,[]))
+    used=set()
+    for i,(token,r,ids,_) in enumerate(detected):
+        candidates=[]
+        for idx,(_,_,blockno,lines,_) in enumerate(entries):
+            for n,line,terms,compact in lines:
+                overlap=(r&(line+pdf.Rect(-1,-1,1,1))).get_area()/max(r.get_area(),1e-6)
+                if overlap<.65:
+                    continue
+                # IDs are a useful tie-breaker, not evidence on their own.
+                # Match the visible word at its source line first.
+                if token not in terms and token not in compact:
+                    continue
+                candidates.append((overlap,ids==(blockno,n),idx))
+        if not candidates:
+            if len(token)>=3 and token.isalpha():
+                raise NativeTextMissing(token,local=True)
+            continue
+        maximum=max(c[0] for c in candidates)
+        best=max((c for c in candidates if c[0]>=maximum-.02),key=lambda c:(c[1],c[0]))
+        # Two distinct overlapping text blocks with no independent ownership
+        # remain unsafe rather than silently assigning a word to the wrong one.
+        owners={idx for score,exact,idx in candidates if score>=best[0]-.02 and exact==best[1]}
+        if len(owners)>1 and len(token)>=3 and token.isalpha():
+            raise NativeTextMissing(token,local=True)
+        entries[best[2]][4].append(r)
+        used.add(i)
+    return [(rect,b,regions) for rect,b,_,_,regions in entries],used
+
+
 def _render_arabic(page,out,payload):
     rows=_layout_blocks(page,payload)
     if not any(not b.get("keep",False) for _,b in rows):
@@ -908,13 +961,7 @@ def _render_arabic(page,out,payload):
     guided=bool(native_only and rows and all(type(b.get("source_id")) is int for _,b in rows))
     if guided:
         plan={b["source_id"]:b for b in native_plan(page)}
-        located=[];used=set()
-        for rect,b in rows:
-            entry=plan[b["source_id"]];blockno=entry["pdf_block"]
-            line_ids=entry.get("pdf_lines")
-            indexes=[i for i,w in enumerate(detected) if w[2][0]==blockno and (line_ids is None or w[2][1] in line_ids)]
-            used.update(indexes)
-            located.append((rect,b,[detected[i][1] for i in indexes]))
+        located,used=_guided_native_locations(page,rows,detected,plan)
     else:
         located,used=locate(page,rows,detected,None if native_only else image)
     adjusted=[]
@@ -922,8 +969,9 @@ def _render_arabic(page,out,payload):
         with pdf.open() as work:
             work.insert_pdf(page.parent,from_page=page.number,to_page=page.number)
             copy=work[0]
-            if any(k not in used and len(n[0])>=3 and n[0].isalpha() for k,n in enumerate(detected)):
-                raise ValueError("slide_native_text_missing")
+            missing=next((n[0] for k,n in enumerate(detected) if k not in used and len(n[0])>=3 and n[0].isalpha()),None)
+            if missing:
+                raise NativeTextMissing(missing,local=guided)
             keep_rects=[r for r,b,_ in located if b.get("keep",False)]
             for block in page.get_text("dict",flags=pdf.TEXTFLAGS_DICT & ~pdf.TEXT_PRESERVE_IMAGES)["blocks"]:
                 for line in block.get("lines",[]):
@@ -936,7 +984,7 @@ def _render_arabic(page,out,payload):
             pm=copy.get_pixmap(matrix=pdf.Matrix(scale,scale),colorspace=pdf.csRGB,alpha=False)
             image=np.array(Image.frombytes("RGB",(pm.width,pm.height),pm.samples))
             # All translatable native words must be absent after redaction.
-            _native_coverage(page,[(r,b) for r,b,_ in located])
+            _native_coverage(page,[(r,b) for r,b,_ in located],local=guided)
             if any(len(w[4])>=3 and re.search("[A-Za-z]{3,}",w[4]) and
                    not any((pdf.Rect(w[:4])&r).get_area()>.25*pdf.Rect(w[:4]).get_area()
                            for r,b,_ in located if b.get("keep",False))
@@ -1144,7 +1192,7 @@ def render_slide_pairs(source_path,destination,pages,*,cache_dir=None,source_dig
             prefix=None
             if cache_dir is not None:
                 # Only reuse pairs previously accepted for this exact source and reply.
-                key=hashlib.sha256(("slide-pair-v2\n"+source_digest+"\n"+json.dumps(pages[i],sort_keys=True,ensure_ascii=False)).encode("utf-8")).hexdigest()
+                key=hashlib.sha256(("slide-pair-v3\n"+source_digest+"\n"+json.dumps(pages[i],sort_keys=True,ensure_ascii=False)).encode("utf-8")).hexdigest()
                 prefix=cache_dir/f"{i}-{key}"
                 restored=False
                 for has_text in (True,False):
@@ -1174,6 +1222,7 @@ def render_slide_pairs(source_path,destination,pages,*,cache_dir=None,source_dig
             except (ValueError,RuntimeError,TypeError,KeyError) as error:
                 code=str(error)
                 failures[i]=code if code.startswith("slide_") and len(code)<50 else "slide_render"
+                if isinstance(error,NativeTextMissing):diagnostics[i]=error.word
                 match=re.search(r"_b(\d+)$",code)
                 if match:
                     n=int(match.group(1))
