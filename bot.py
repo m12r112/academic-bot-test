@@ -750,6 +750,7 @@ def perform_slide_translation(j):
         staged.write_text(json.dumps(state,ensure_ascii=False),encoding="utf-8")
         staged.replace(cache)
     if state is None:
+        j["slide_progress"]=f"جاري الترجمة لدى Google ({count} سلايد)."
         j["failure_phase"]="gemini_translation"
         raw=model_request(j,contents,"translate",count)
         state={"fingerprint":fingerprint,"raw":raw,"repairs":[]}
@@ -778,18 +779,26 @@ def perform_slide_translation(j):
     # Always revalidate the cached response before spending any more tokens.
     # Only the currently rejected pages enter each of three bounded repairs.
     # Successful pages are never replaced by a later repair response.
+    known_passed=0
     for repair_round in range(4):
         j["failure_phase"]="pdf_render"
+        def progress(current,total,passed):
+            j["slide_progress"]=(f"فحص السلايدات محليًا | جولة {repair_round+1}\n"
+                                 f"السلايد {current} من {total} | اجتاز {max(known_passed,passed)} من {total}.")
         try:
-            render_slide_pairs(source,temporary,pages)
+            render_slide_pairs(source,temporary,pages,cache_dir=j["dir"]/"slide-copy-render-cache",
+                               source_digest=fingerprint,progress=progress)
             break
         except SlideCopyCheck as error:
             save_failed(error)
+            known_passed=count-len(error.slide_failures)
             if repair_round==3:
                 raise
             scope=tuple(sorted(p for p in error.slide_failures if 1<=p<=count))
             if not scope:
                 raise
+        j["slide_progress"]=(f"اجتاز {known_passed} من {count} سلايد.\n"
+                             f"Google تصحح {len(scope)} سلايد فقط | محاولة {repair_round+1} من ٣.")
         j["failure_phase"]="gemini_translation"
         j["slide_repair_codes"]=j["slide_pending_failures"]
         try:
@@ -804,6 +813,7 @@ def perform_slide_translation(j):
         except (ValueError,TypeError):
             fixed={}
         pages.update({p:row for p,row in fixed.items() if p in scope})
+    j["slide_progress"]="اكتمل الفحص؛ جاري تجميع الملف النهائي."
     temporary.replace(destination)
     failures.unlink(missing_ok=True)
     j.pop("slide_pending_failures",None)
@@ -1103,6 +1113,10 @@ async def process(bot, j, kind, suffix=None, single=None):
     j["stage"] = "busy"
     j.pop("reused_translation_reply",None)
     j.pop("slide_pending_failures",None)
+    slide_job=not is_ocr and bool(j.get("slide_copy")) and not j.get("background_trial")
+    if slide_job:
+        j["slide_started"]=time.monotonic()
+        j["slide_progress"]="جاري تهيئة طلب السلايدات."
     persist(j, "قيد المعالجة")
     msg = None
     gen = None
@@ -1116,7 +1130,22 @@ async def process(bot, j, kind, suffix=None, single=None):
         j["failure_phase"]="ocr" if is_ocr else "translation_prepare"
         gen = perform_ocr(j, [single] if single is not None else j["pages"][1]) if is_ocr else perform_translation(j, suffix)
         completed = 0
-        while (i := await asyncio.to_thread(nnext, gen)) is not False:
+        while True:
+            if slide_job:
+                worker=asyncio.create_task(asyncio.to_thread(nnext,gen))
+                while not (await asyncio.wait({worker},timeout=20))[0]:
+                    if msg is None:
+                        continue
+                    elapsed=int(time.monotonic()-j["slide_started"])
+                    try:
+                        await msg.edit_text(j["slide_progress"]+f"\nالوقت المنقضي: {elapsed//60} د {elapsed%60} ث.")
+                    except TelegramError:
+                        pass
+                i=worker.result()
+            else:
+                i=await asyncio.to_thread(nnext,gen)
+            if i is False:
+                break
             if i is None:
                 continue
             completed += 1
@@ -1132,6 +1161,11 @@ async def process(bot, j, kind, suffix=None, single=None):
         review_rows = [[("وافق وكمّل PDF","pdf")], [("إعادة صفحة","redo"),("إلغاء","cancel")]]
         rows = review_rows if needs_review else []
         j["failure_phase"]="telegram_delivery"
+        if slide_job and msg is not None:
+            try:
+                await msg.edit_text("اكتمل فحص السلايدات، جاري إرسال PDF.")
+            except TelegramError:
+                pass
         await bot.send_document(j["chat"], file, filename="translation.pdf" if not is_ocr else "converted.pdf", caption=token_report(j), reply_markup=keyboard(rows+[[("الدعم لهذا الطلب","help")]],j))
         persist(j, "بانتظار مراجعتك" if needs_review else "مكتمل")
         j["stage"] = "review" if needs_review else "done"
@@ -1429,6 +1463,9 @@ async def click(u, c):
             rows = con.execute("SELECT id,kind,state FROM jobs ORDER BY rowid DESC LIMIT 15").fetchall()
             count = con.execute("SELECT COUNT(*) from jobs").fetchone()[0]
         body = "\n".join(f"#{k} | {'ترجمة' if m=='translate' else 'تحويل'} | {s}" for k,m,s in rows)
+        if j and j.get("stage")=="busy" and j.get("slide_copy") and j.get("slide_started") is not None:
+            elapsed=int(time.monotonic()-j["slide_started"])
+            body+=f"\n\n#{j['id']} | "+j.get("slide_progress","جاري المعالجة.")+f"\nالوقت المنقضي: {elapsed//60} د {elapsed%60} ث."
         await q.message.reply_text(f"عدد طلباتك: {count}\nالرصيد: الدفع معطّل بالتجربة.\n\n"+(body or "بعد ما عندك طلبات."))
         return
     if a == "support":
