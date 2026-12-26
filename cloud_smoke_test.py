@@ -1823,14 +1823,15 @@ with tempfile.TemporaryDirectory() as d:
     def mock_request(j, contents, mode, count, **kwargs):
         scope=kwargs.get("repair_pages")
         calls.append(scope)
-        rejected=missing if scope is None else (9,13) if scope==missing else ()
+        rejected=missing if scope is None else (9,13) if len(calls)<=3 else ()
         with pdf.open(stream=contents,filetype="pdf") as doc:
             payload={"pages":{str(i):{"text":{str(k):"" if i in rejected else "التوازن الحراري"
                        for k,(_,_,t) in enumerate(_document_blocks(doc[i-1]),1) if not _immutable(t)},
                        "figures":{}} for i in (scope or range(1,37))}}
-            return document_reply_html(json.dumps(payload,ensure_ascii=False),doc)
+            assert kwargs.get("raw_document") is True
+            return json.dumps(payload,ensure_ascii=False)
     ns={"json":json,"re":re,"pdf":pdf,"hashlib":hashlib,"model_request":mock_request}
-    selected=[funcs[name] for name in ("recover_translation_pages","perform_translation")]
+    selected=[funcs[name] for name in ("recover_translation_pages","perform_mixed_element_translation","perform_translation")]
     selected.append(next(v for v in bot_tree.body if isinstance(v,ast.ClassDef) and v.name=="ModelIncomplete"))
     exec(compile(ast.Module(body=selected,type_ignores=[]),"scope36","exec"),ns)
     try:
@@ -1839,11 +1840,12 @@ with tempfile.TemporaryDirectory() as d:
         assert str(e)=="content_missing" and tuple(e.pages)==(9,13),str(e)
     else:
         raise AssertionError("Incomplete translation was accepted")
-    checkpoint=json.loads((d/"translation-partial.json").read_text(encoding="utf-8"))
-    assert set(map(int,checkpoint["pages"]))==set(range(1,37))-{9,13}
+    checkpoint=json.loads((d/"translation-elements.json").read_text(encoding="utf-8"))
+    retained=json.loads(checkpoint["response"])["pages"]
+    assert {int(k) for k,p in retained.items() if p["text"]}==set(range(1,37))-{9,13}
     assert list(ns["perform_translation"](job,"pdf"))==[36]
-    assert calls==[None,missing,(9,13)],calls
-    assert (d/"translation-html.pdf").is_file() and not (d/"translation-partial.json").exists()
+    assert calls==[None,missing,(9,13),(9,13)],calls
+    assert (d/"translation-html.pdf").is_file() and not (d/"translation-elements.json").exists()
 print("A4_REPAIR_RETAINS_34_OF_36_PAGES_PASS")
 
 # Mixed cost report: per scanned page, including two OCR replies, not per whole PDF.
@@ -1862,3 +1864,66 @@ with tempfile.TemporaryDirectory() as d:
     assert "79.2 د.ع (26.4/صفحة)" in report,report
     assert len(report)<1024,report
 print("MIXED_USAGE_SEPARATE_COST_PER_SCANNED_PAGE_PASS")
+
+
+# Mixed source: overlapping image layers are a single rendered crop.
+# Keep correct paragraphs and figures across a correction, reject omissions.
+from pdf_preservation import MixedElementState, document_translation_prompt, _check_sections
+from html_translation import SECTION
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    def png(color):
+        buffer=BytesIO()
+        Image.new("RGB",(420,240),color).save(buffer,format="PNG")
+        return buffer.getvalue()
+    with pdf.open() as doc:
+        for i in range(1,37):
+            page=doc.new_page(width=595,height=842)
+            page.insert_text((72,380),"1. An academic paragraph about thermal energy.")
+            page.insert_text((72,640),"2. A separate statement for the reader.")
+            if i in (3,5,8,9,13):
+                page.insert_image(pdf.Rect(95,190,495,350),stream=png("white"),keep_proportion=False)
+                if i in (5,9,13):
+                    page.insert_image(pdf.Rect(100,195,490,345),stream=png("lightblue"),keep_proportion=False)
+                if i in (9,13):
+                    page.insert_image(pdf.Rect(95,410,495,550),stream=png("pink"),keep_proportion=False)
+                    page.insert_image(pdf.Rect(100,415,490,545),stream=png("yellow"),keep_proportion=False)
+        doc.set_metadata({"keywords":"academic-ocr-rebuilt:11,24,29"})
+        assert [len(_document_figures(doc)[i]) for i in (3,5,8,9,13)]==[1,1,1,2,2]
+        state=MixedElementState(doc)
+        missing_ids=("3","5","8","9","13")
+        complete={"pages":{k:{"text":{n:"ترجمة أكاديمية سليمة للمعلومات الواردة في الفقرة" for n in p["text"]},
+                    "figures":{n:[] for n in p["figures"]}} for k,p in state.expected.items()}}
+        first=json.loads(json.dumps(complete))
+        for k in missing_ids:
+            first["pages"][k]["figures"].pop("1")
+        first["pages"]["9"]["text"].pop("2")
+        state.ingest(json.dumps(first,ensure_ascii=False))
+        old=state.data["3"]["text"].copy()
+        scope=state.missing()
+        assert tuple(scope)==missing_ids and scope["9"]=={"text":["2"],"figures":["1"]},scope
+        assert not scope["3"]["text"] and scope["13"]["figures"]==["1"]
+        prompt=document_translation_prompt(doc,tuple(map(int,scope)),scope)
+        assert "ELEMENT repair" in prompt and "PAGE-relative rectangles" in prompt
+        assert "Source page 3 (paragraph ID to original text): {}" in prompt
+        assert "Source page 9 (paragraph ID to original text):" in prompt
+        correction={"pages":{k:{"text":{n:complete["pages"][k]["text"][n] for n in v["text"]},
+                   "figures":{n:[] for n in v["figures"]}} for k,v in scope.items()}}
+        correction["pages"]["3"]["text"]={"1":"نص مختلف لا يجوز أن يكتب فوق الترجمة الصحيحة"}
+        state.ingest(json.dumps(correction,ensure_ascii=False),scope)
+        assert not state.missing() and state.data["3"]["text"]==old
+        parts=[m[2] for m in SECTION.finditer(state.html())]
+        assert _check_sections(parts,doc)==()
+        doc.save(d/"mixed-source.pdf")
+        render_preserved_translation(state.html(),d/"mixed-source.pdf",d/"mixed-output.pdf",36,strict_pairs=True)
+        with pdf.open(d/"mixed-output.pdf") as result:
+            assert len(result)>=36 and any(re.search(r"[\u0621-\u064a]",page.get_text()) for page in result)
+        # Missing labels must never be synthesized by the bot; invalid
+        # response figures or missing Arabic remain pending.
+        negative=MixedElementState(doc)
+        first["pages"]["3"]["figures"]["1"]=[{"text":"English only"}]
+        negative.ingest(json.dumps(first,ensure_ascii=False))
+        assert negative.missing()["3"]["figures"]==["1"]
+        assert _check_sections([m[2] for m in SECTION.finditer(negative.html())],doc)
+        assert MixedElementState.parse('{"pages":{"1":{"text":{"1":"ترجمة"},"figures":{}},"2":{"text":',partial=True).keys()=={"1"}
+print("MIXED_LAYERED_FIGURES_ELEMENT_REPAIR_PASS")
