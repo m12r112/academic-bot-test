@@ -467,7 +467,7 @@ def _verify_source_pixels(page,pixels,allowed=()):
 
 def _localized_crop(pixels, raw):
     """Add smaller Arabic to empty space on any of the 4 sides around each label."""
-    from arabic_style import font_css, science_markup
+    from arabic_style import font_css, science_markup, unsupported_glyphs
     labels=json.loads(raw)
     if not isinstance(labels,list) or not 1<=len(labels)<=40:
         raise ValueError("labels")
@@ -484,7 +484,7 @@ def _localized_crop(pixels, raw):
         annotated=[]
         for label,original in zip(labels,originals):
             text=label["text"]
-            if not isinstance(text,str) or len(text)>220 or any(c in text for c in ("\ufffd","\x00","□")) or not re.search(r"[\u0621-\u064a]",text):
+            if not isinstance(text,str) or len(text)>220 or unsupported_glyphs(text) or any(c in text for c in ("\ufffd","\x00","□")) or not re.search(r"[\u0621-\u064a]",text):
                 raise ValueError("invalid label")
             hint=None
             if "target" in label and label["target"] is not None:
