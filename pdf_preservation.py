@@ -10,7 +10,7 @@ from statistics import median
 import pymupdf as pdf
 
 from html_translation import (PRINT_STYLE, _parts, _part_html, _text,
-                              page_design, slide_originals, source_figures, _localized_crop, _label_list)
+                              page_design, slide_originals, source_figures, _localized_crop, _label_list, _figure_bounds)
 from html_pilot import MODEL_END, PilotFailure
 from documents import slide_layout, is_reconstructed_page, mixed_rebuilt
 from arabic_style import font_css, style_runs, block_style, style_css, styled_paragraph
@@ -872,8 +872,11 @@ a nearby empty target. Chemical bonds, atom symbols, numbers and equations remai
 untouched. For an image with English labels, put one record for each label
 in an array under its image ID in figures. A label record has text (the Arabic),
 box (original label bounds), and an optional target (adjacent empty bounds).
-Use figure-relative 0-1000 integer coordinates [x0,y0,x1,y1]. Include the Arabic
-label text even if no safe box exists. Place each label's target on whichever of
+Use figure-relative 0-1000 integer coordinates [x0,y0,x1,y1]. The original
+label box tightly encloses the actual source text even if it is a long
+multiline paragraph. Split genuinely separate labels, never combine a full
+diagram into one label. The optional target is distinct: it must be an empty
+adjacent area. Include the Arabic label text even if no safe target exists. Place each label's target on whichever of
 the four sides around the original label (above, below, right, or left) has clean
 empty space without covering lines, symbols, or other labels. Do not invent labels
 for unlabeled images. On a page without indexed prose, account for every listed
@@ -957,6 +960,7 @@ class MixedElementState:
         self.rejected={}
         self.source=source
         figures=_document_figures(source)
+        self.figures=figures
         self.vector_figures={str(i):{str(k):r for k,r in enumerate(figures.get(i,()),1)
                                    if tuple(r) in {tuple(v) for v in _framed_vector_regions(page)}}
                              for i,page in enumerate(source,1)}
@@ -1055,14 +1059,36 @@ class MixedElementState:
                 region=self.vector_figures[page].get(k)
                 if region is not None:
                     rows=_verified_vector_labels(self.source[int(page)-1],region,rows)
-                if (isinstance(rows,list) and len(rows)<=40
-                    and len(json.dumps(rows,ensure_ascii=False))<=12000
-                    and all(_label_list(json.dumps([row],ensure_ascii=False)) for row in rows)):
+                valid=(isinstance(rows,list) and len(rows)<=40
+                       and len(json.dumps(rows,ensure_ascii=False))<=12000
+                       and all(_label_list(json.dumps([row],ensure_ascii=False)) for row in rows))
+                reason="missing_key" if k not in labels else "invalid_labels"
+                if valid and rows:
+                    # Validate the same actual crop and source-anchor geometry
+                    # used by the renderer before committing a paid response
+                    # as accepted. Local failure remains a missing figure ID,
+                    # so only that item is requested during automatic repair.
+                    pg=self.source[int(page)-1]
+                    rect=self.figures[int(page)][int(k)-1]
+                    pix=pg.get_pixmap(clip=rect,matrix=pdf.Matrix(2,2),alpha=False)
+                    try:
+                        for row in rows:
+                            _figure_bounds(row.get("box"),pix.width,pix.height,anchor=True)
+                    except (ValueError,TypeError,KeyError,IndexError):
+                        valid=False
+                        reason="invalid_label_bounds"
+                    if valid:
+                        try:
+                            _localized_crop(pix,json.dumps(rows,ensure_ascii=False))
+                        except (ValueError,TypeError,RuntimeError,KeyError,IndexError):
+                            valid=False
+                            reason="label_layout"
+                if valid:
                     # An explicit [] is legitimate only when the model has
                     # inspected the indexed image and found no labels.
                     self.data[page]["figures"].setdefault(k,rows)
                 else:
-                    self.rejected[(page,"figures",k)]="missing_key" if k not in labels else "invalid_labels"
+                    self.rejected[(page,"figures",k)]=reason
 
     def raw(self):
         return json.dumps({"pages":self.data},ensure_ascii=False)
@@ -1279,7 +1305,11 @@ def _figure_additions(part,base,figures,*,keep_unlabeled=False):
         try:
             png=_localized_crop(pix,raw) if names else pix.tobytes("png")
         except (ValueError,TypeError,RuntimeError,KeyError,IndexError):
-            raise TranslationCheck("image_missing",(base.number+1,)) from None
+            page=str(base.number+1)
+            error=TranslationCheck("image_missing",(base.number+1,))
+            error.missing_elements={page:{"text":[],"figures":[str(n)]}}
+            error.missing_reasons={page:{"text":{},"figures":{str(n):"label_layout"}}}
+            raise error from None
         expanded=bool(png and pdf.Pixmap(png).width>pix.width+3)
         if png and mixed_rebuilt(base.parent) and len(png)>500000:
             jpeg=pdf.Pixmap(png).tobytes("jpeg",jpg_quality=94)
@@ -2079,5 +2109,6 @@ def render_preserved_translation(raw,source_path,destination,count,*,original_pa
         if not arabic_found and not any(ARABIC.search(normalize("NFKC",p.get_text())) for p in output):
             raise PilotFailure("content_missing")
         destination.write_bytes(output.tobytes(garbage=4,deflate=True,deflate_images=True,deflate_fonts=True,use_objstms=1))
+
 
 
