@@ -250,14 +250,22 @@ def _label_list(raw):
                         and re.search(r"[\u0621-\u064a]",row["text"])))
 
 
-def _figure_box(value,pixels):
+def _figure_bounds(value,width,height,*,anchor=False):
     if (not isinstance(value,list) or len(value)!=4
             or any(type(v) is not int or not 0<=v<=1000 for v in value)):
         raise ValueError("invalid label bounds")
-    r=pdf.Rect(*(v*(pixels.width if i%2==0 else pixels.height)/1000 for i,v in enumerate(value)))
-    if r.width<8 or r.height<7 or r.get_area()>.22*pixels.width*pixels.height:
+    r=pdf.Rect(*(v*(width if i%2==0 else height)/1000 for i,v in enumerate(value)))
+    # A source anchor may be a small symbol label or a multiline explanatory
+    # paragraph. It is not an area on which we may paint. Only the proposed
+    # target must satisfy the original small, safe-placement limits.
+    if (r.width<(1 if anchor else 8) or r.height<(1 if anchor else 7)
+            or r.get_area()>(.90 if anchor else .22)*width*height):
         raise ValueError("unsafe label bounds")
     return r
+
+
+def _figure_box(value,pixels,*,anchor=False):
+    return _figure_bounds(value,pixels.width,pixels.height,anchor=anchor)
 
 
 def _adjacent_side_ok(original, r):
@@ -345,7 +353,7 @@ def _localized_crop(pixels, raw):
     with pdf.open() as panel:
         p=panel.new_page(width=pixels.width,height=pixels.height)
         p.insert_image(p.rect,pixmap=pixels)
-        originals=[_figure_box(label["box"],pixels) for label in labels]
+        originals=[_figure_box(label["box"],pixels,anchor=True) for label in labels]
         occupied=list(originals)
         unresolved=[]
         for label,original in zip(labels,originals):
@@ -368,6 +376,8 @@ def _localized_crop(pixels, raw):
                     continue
                 fg="#111" if sum(data[:3])>382 else "#fff"
                 size=min(30,original.height*.62,r.height*.75)
+                if original.get_area()>.22*pixels.width*pixels.height:
+                    size=min(size,16)
                 if size<5:
                     continue
                 spare,_=p.insert_htmlbox(r,'<div dir="rtl">'+escape(text)+"</div>",
@@ -392,6 +402,10 @@ def _localized_crop(pixels, raw):
             measured=[]
             for r,text in sorted(entries,key=lambda v:(v[0].y0+v[0].y1)/2):
                 size=max(7,min(26,r.height*.62))
+                # Multiline anchors must not use their total block height as
+                # the font size. Preserve readable, smaller callout text.
+                if r.get_area()>.22*w*h:
+                    size=min(size,16)
                 html='<div dir="rtl">'+escape(text)+"</div>"
                 css=f"div {{margin:0;color:#111;font-size:{size}pt;line-height:1.05}}"
                 more,filled=pdf.Story(html,user_css=css).place(pdf.Rect(0,0,available,2000))
@@ -761,4 +775,5 @@ def render_html_translation(raw, source_path, destination, count):
                 check.insert_pdf(source,from_page=0,to_page=0,start_at=0)
         result=check.tobytes(garbage=3,deflate=True)
     destination.write_bytes(result)
+
 
