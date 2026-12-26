@@ -65,8 +65,8 @@ def repeated_slide_art(doc):
 
 def scan_pages(path):
     with pdf.open(path) as doc:
-        if not doc.is_pdf or doc.needs_pass or not 1 <= len(doc) <= 20:
-            raise ValueError("النسخة التجريبية تقبل PDF غير مشفّر من ١ إلى ٢٠ صفحة.")
+        if not doc.is_pdf or doc.needs_pass or len(doc) < 1:
+            raise ValueError("الملف يجب أن يكون PDF غير مشفّر ويحتوي على صفحة واحدة على الأقل.")
         scanned = []
         artwork = repeated_slide_art(doc) if slide_layout(doc) else {}
         for i, page in enumerate(doc):
