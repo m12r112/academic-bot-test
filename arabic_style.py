@@ -78,12 +78,53 @@ def _font_faces():
     return fonts
 
 
+@lru_cache(maxsize=1)
+def _science_faces():
+    # MuPDF's implicit Arabic fallback can render superscript plus as .notdef
+    # even though the source string is correct. Register a font that has it.
+    candidates=(Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+                Path(os.environ.get("WINDIR","C:/Windows"))/"Fonts"/"arial.ttf")
+    regular=next((p for p in candidates if p.is_file()),None)
+    if regular is None:
+        return ()
+    bold=regular.with_name("DejaVuSans-Bold.ttf" if regular.name=="DejaVuSans.ttf" else "arialbd.ttf")
+    return tuple((weight,name,path.read_bytes()) for weight,name,path in
+                 (("normal","AcademicScience.ttf",regular),("bold","AcademicScience-Bold.ttf",bold))
+                 if path.is_file())
+
+
+# Keep mathematical/chemical tokens together in RTL paragraphs; ordinary
+# Arabic runs retain their original font, size, weight and color.
+# A run can contain spaces inside a formula. Direction marks, rather than
+# the HTML dir attribute alone, prevent a leading charge from jumping onto
+# another symbol in MuPDF's RTL layout.
+_SCI_ATOM=r"[A-Za-z0-9α-ωΑ-ΩµμÅ°\u2070-\u209f²³¹\u2100-\u214f\u2190-\u22ff\u27c0-\u27ef\u27f0-\u27ff\u2900-\u2aff±×÷=+−∓<>/%^.,:;()\[\]{}-]"
+_SCI_RUN=re.compile(_SCI_ATOM+r"+(?:[ \t]+"+_SCI_ATOM+r"+)*")
+_SCI_MARK=re.compile(r"[α-ωΑ-ΩµμÅ°\u2070-\u209f²³¹\u2100-\u214f\u2190-\u22ff\u27c0-\u27ff\u2900-\u2aff±×÷=+−∓<>]|\d[-,](?=[A-Za-z\d])")
+
+def science_markup(text):
+    chunks=[]
+    cursor=0
+    for m in _SCI_RUN.finditer(text):
+        if not _SCI_MARK.search(m[0]) and not re.fullmatch(r"\d+(?:,\d+)*-",m[0]):
+            continue
+        chunks.append(escape(text[cursor:m.start()]).replace("\n","<br>"))
+        chunks.append('<span dir="ltr" style="font-family:AcademicScience,sans-serif">\u200e'+escape(m[0])+'\u200e</span>')
+        cursor=m.end()
+    chunks.append(escape(text[cursor:]).replace("\n","<br>"))
+    return "".join(chunks)
+
+
 def font_css(archive):
     css=[]
     for family,weight,style,name,data in _font_faces():
         if not archive.has_entry(name):
             archive.add((data,name))
         css.append(f"@font-face {{font-family:{family};font-weight:{weight};font-style:{style};src:url({name});}}")
+    for weight,name,data in _science_faces():
+        if not archive.has_entry(name):
+            archive.add((data,name))
+        css.append(f"@font-face {{font-family:AcademicScience;font-weight:{weight};src:url({name});}}")
     return "\n".join(css)
 
 
@@ -151,7 +192,7 @@ def styled_paragraph(text,base,exceptions):
     cursor=0
     current=None
     for m in _MARKER.finditer(text):
-        part=escape(text[cursor:m.start()]).replace("\n","<br>")
+        part=science_markup(text[cursor:m.start()])
         if part:
             chunks.append(f'<span style="{style_css(exceptions[current-1][0])}">{part}</span>' if current else part)
         n=int(m[2])
@@ -160,7 +201,7 @@ def styled_paragraph(text,base,exceptions):
         elif m[1]:
             current=None
         cursor=m.end()
-    part=escape(text[cursor:]).replace("\n","<br>")
+    part=science_markup(text[cursor:])
     if part:
         chunks.append(f'<span style="{style_css(exceptions[current-1][0])}">{part}</span>' if current else part)
     return '<p dir="rtl" style="'+style_css(base)+'">'+''.join(chunks)+"</p>"
