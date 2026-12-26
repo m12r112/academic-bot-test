@@ -1723,3 +1723,49 @@ with tempfile.TemporaryDirectory() as tmp:
         found=page.search_for("Next heading")
         assert found and found[0].y0<page.rect.height*.7
 print("NATIVE_A4_BADGE_AND_CONTINUATION_PASS")
+
+# Wide native two-line heading backplates must not break a continuous
+# portrait body, and translated prose must stay inside the native column.
+from pdf_preservation import _document_figures, _source_body_bounds
+with tempfile.TemporaryDirectory() as tmp:
+    tmp=Path(tmp)
+    bg=BytesIO()
+    Image.new("RGB",(500,70),(214,225,237)).save(bg,format="PNG")
+    with pdf.open() as source:
+        for n in range(2):
+            page=source.new_page(width=612,height=792)
+            bounds=pdf.Rect(88,95,270,132) if n==0 else pdf.Rect(78,95,550,151)
+            page.insert_image(bounds,stream=bg.getvalue(),keep_proportion=False)
+            page.insert_text((99,117),("First heading" if n==0 else "Second heading covers two lines"),
+                             fontname="hebo",fontsize=14,color=(1,0,0))
+            if n:
+                page.insert_text((99,137),"within one decorative backplate",fontname="hebo",fontsize=14,color=(1,0,0))
+            # Long text lines at a deliberately broad left/right margin.
+            for k,line in enumerate((
+                "The sample has a carefully measured chemical concentration that is recorded for analysis.",
+                "The laboratory technician repeats the entire measurement using a calibrated instrument.")):
+                page.insert_text((90,178+k*19),line if n==0 else line.replace("The ","This ",1),fontsize=10)
+        assert 2 in source_figures(source)
+        assert _document_figures(source)=={}
+        assert all(_plain_badge_flow(page,()) for page in source)
+        assert "\n" in _document_layout(source[1])[2][0][2]
+        limits=[_source_body_bounds(page,_document_layout(page)[1]) for page in source]
+        assert all(left>=89 and right<550 for left,right in limits)
+        payload={"pages":{}}
+        for i,page in enumerate(source,1):
+            blocks=_document_layout(page)[2]
+            values={str(j):("عنوان أول" if i==1 else "عنوان ثان\nداخل إطار واحد")
+                    if j==1 else "يُقاس تركيز المادة الكيميائية في العينة بدقة ويُسجل للتحليل وتُعاد العملية للتحقق من النتيجة."
+                    for j in range(1,len(blocks)+1)}
+            payload["pages"][str(i)]={"text":values,"figures":{}}
+        raw=document_reply_html(json.dumps(payload,ensure_ascii=False),source)
+        source.save(tmp/"wide-source.pdf")
+    render_preserved_translation(raw,tmp/"wide-source.pdf",tmp/"wide-out.pdf",2,strict_pairs=True)
+    with pdf.open(tmp/"wide-out.pdf") as output:
+        assert len(output)==1 and "Second heading covers two lines" in output[0].get_text()
+        arabic_spans=[pdf.Rect(s["bbox"]) for b in output[0].get_text("dict")["blocks"]
+                      for l in b.get("lines",[]) for s in l["spans"]
+                      if re.search(r"[\u0621-\u064a]",s["text"])]
+        assert arabic_spans
+        assert all(r.x0>=min(x[0] for x in limits)-1 and r.x1<=max(x[1] for x in limits)+1 for r in arabic_spans)
+print("NATIVE_WIDE_HEADING_FLOW_AND_COLUMN_BOUNDS_PASS")
