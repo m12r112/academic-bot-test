@@ -4,12 +4,14 @@ Gemini supplies text and positions; this renderer never asks it to redraw graphi
 The original PDF page is copied unchanged. Only original-text pixels are removed
 from the Arabic copy; replacement text is actual selectable PDF text.
 """
+import hashlib
 import json
 import math
 import re
 from collections import Counter
 from html import escape
 from io import BytesIO
+from pathlib import Path
 from unicodedata import normalize
 
 import pymupdf as pdf
@@ -1014,18 +1016,56 @@ def _geometry_diagnostic(rows,index):
     return {"b":index,"box":safe_box(row),"occurrences":count,"exact_blocks":exact,"matching_boxes":matches}
 
 
-def render_slide_pairs(source_path,destination,pages):
+def render_slide_pairs(source_path,destination,pages,*,cache_dir=None,source_digest=None,progress=None):
     """Atomic all-or-nothing output: EN1 AR1 EN2 AR2, etc."""
     failures={};diagnostics={};geometry_details={};translated=False
+    if cache_dir is not None:
+        cache_dir=Path(cache_dir)
+        try:
+            cache_dir.mkdir(parents=True,exist_ok=True)
+        except OSError:
+            cache_dir=None
+        if cache_dir is not None:
+            source_digest=source_digest or hashlib.sha256(Path(source_path).read_bytes()).hexdigest()
+    passed=0
     with pdf.open(source_path) as source,pdf.open() as out:
         for i,page in enumerate(source,1):
+            if progress is not None:
+                progress(i,len(source),passed)
             if i not in pages:
                 failures[i]="slide_page_map"
                 continue
             before=len(out)
+            prefix=None
+            if cache_dir is not None:
+                # Only reuse pairs previously accepted for this exact source and reply.
+                key=hashlib.sha256(("slide-pair-v1\n"+source_digest+"\n"+json.dumps(pages[i],sort_keys=True,ensure_ascii=False)).encode("utf-8")).hexdigest()
+                prefix=cache_dir/f"{i}-{key}"
+                restored=False
+                for has_text in (True,False):
+                    entry=prefix.with_name(prefix.name+("-t.pdf" if has_text else "-n.pdf"))
+                    if not entry.is_file():
+                        continue
+                    try:
+                        with pdf.open(entry) as pair:
+                            if len(pair)!=2 or any(p.rect!=page.rect for p in pair):
+                                continue
+                            out.insert_pdf(pair)
+                        translated=translated or has_text
+                        restored=True
+                        break
+                    except (OSError,ValueError,RuntimeError):
+                        if len(out)>before:
+                            out.delete_pages(from_page=before,to_page=len(out)-1)
+                if restored:
+                    passed+=1
+                    continue
             out.insert_pdf(source,from_page=i-1,to_page=i-1)
             try:
-                translated=_render_arabic(page,out,pages[i]) or translated
+                has_text=bool(_render_arabic(page,out,pages[i]))
+                if len(out)!=before+2:
+                    raise ValueError("slide_page_map")
+                translated=has_text or translated
             except (ValueError,RuntimeError,TypeError,KeyError) as error:
                 code=str(error)
                 failures[i]=code if code.startswith("slide_") and len(code)<50 else "slide_render"
@@ -1040,6 +1080,21 @@ def render_slide_pairs(source_path,destination,pages):
                             meta=_geometry_diagnostic(rows,n)
                             if meta is not None:geometry_details[i]=meta
                 out.delete_pages(from_page=before,to_page=len(out)-1)
+                continue
+            passed+=1
+            if prefix is not None:
+                entry=prefix.with_name(prefix.name+("-t.pdf" if has_text else "-n.pdf"))
+                pending=entry.with_suffix(".next")
+                try:
+                    with pdf.open() as pair:
+                        pair.insert_pdf(out,from_page=before,to_page=before+1)
+                        pair.save(pending,garbage=4,deflate=True,deflate_images=True,deflate_fonts=True,use_objstms=1)
+                    pending.replace(entry)
+                except (OSError,ValueError,RuntimeError):
+                    try:pending.unlink(missing_ok=True)
+                    except OSError:pass
+        if progress is not None:
+            progress(len(source),len(source),passed)
         if failures:
             raise SlideCopyCheck(failures,diagnostics,geometry_details)
         if len(out)!=len(source)*2:
