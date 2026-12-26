@@ -345,20 +345,146 @@ def _draw_label_arrow(page,origin,anchor):
         page.draw_polyline([left,anchor,right],color=ink,width=width,lineCap=1,lineJoin=1)
 
 
+def _dedupe_figure_labels(labels,pixels):
+    """Same translated text at the same physical anchor is one target."""
+    result=[]
+    for label in labels:
+        box=_figure_box(label["box"],pixels,anchor=True)
+        key=" ".join(label["text"].split())
+        if any(key==old_key and (box&old).get_area()>=.75*min(box.get_area(),old.get_area())
+               and (box&old).get_area()>=.50*max(box.get_area(),old.get_area())
+               for _,old,old_key in result):
+            continue
+        result.append((label,box,key))
+    return result
+
+def _segment_crosses(a,b,c,d):
+    def side(p,q,r):
+        return (q.x-p.x)*(r.y-p.y)-(q.y-p.y)*(r.x-p.x)
+    return side(a,b,c)*side(a,b,d)<-1e-6 and side(c,d,a)*side(c,d,b)<-1e-6
+
+def _line_hits_box(a,b,r):
+    if r.contains(a) or r.contains(b):
+        return True
+    corners=(r.tl,r.tr,r.br,r.bl,r.tl)
+    return any(_segment_crosses(a,b,c,d) for c,d in zip(corners,corners[1:]))
+
+def _leader_crosses_ink(a,b,pixels,gutter,top):
+    dx,dy=b.x-a.x,b.y-a.y
+    steps=max(1,int(hypot(dx,dy)/4))
+    data=pixels.samples
+    w,h=pixels.width,pixels.height
+    for i in range(steps):
+        f=i/steps
+        x=int(a.x+dx*f-gutter)
+        y=int(a.y+dy*f-top)
+        if not (2<=x<w-2 and 2<=y<h-2) or hypot(dx*(1-f),dy*(1-f))<8:
+            continue
+        # High local contrast is a line/glyph/detail the pointer must avoid.
+        for k in range(3):
+            patch=[data[(j*w+l)*3+k] for j in range(y-2,y+3) for l in range(x-2,x+3)]
+            if max(patch)-min(patch)>60:
+                return True
+    return False
+
+def _figure_glyph_check(page):
+    if any(c[1]==0
+           for span in page.get_texttrace() for c in span["chars"]
+           if c[0] not in (9,10,13,32,8204,8205,8206,8207)):
+        raise ValueError("unrendered figure label glyph")
+
+def _numbered_figure_key(panel,pixels,unresolved,occupied,archive,css_font):
+    """No crossing arrows: keep source intact and match each Arabic entry to
+    its actual source-label crop. Place numbers beside anchors only in flat,
+    empty space; the crop in the key identifies even an overcrowded anchor."""
+    from arabic_style import science_markup
+    w,h=pixels.width,pixels.height
+    size=max(16,min(24,w*.024))
+    side=max(20,size+5)
+    gutter=12
+    key_w=max(w,360)
+    entries=[]
+    for n,(r,t) in enumerate(sorted(unresolved,key=lambda v:(v[0].y0,v[0].x0)),1):
+        css=css_font+f"\ndiv{{margin:0;color:#111;font-size:{size}pt;line-height:1.12}}"
+        html='<div dir="rtl">'+science_markup(t)+"</div>"
+        # Reproduce the source label snippet, not the entire figure.
+        crop=panel[0].get_pixmap(clip=r,alpha=False)
+        crop_w=min(key_w*.38,max(42,crop.width))
+        crop_h=min(100,crop_w*crop.height/max(1,crop.width))
+        more,filled=pdf.Story(html,user_css=css,archive=archive).place(pdf.Rect(0,0,key_w-crop_w-65,2000))
+        if more:
+            raise ValueError("figure key label cannot fit")
+        depth=max(side+8,crop_h+8,filled[3]+8)
+        entries.append((n,r,crop,crop_w,crop_h,html,css,depth))
+    H=h+18+sum(row[-1] for row in entries)
+    with pdf.open() as result:
+        page=result.new_page(width=key_w,height=H)
+        page.show_pdf_page(pdf.Rect(0,0,w,h),panel,0)
+        y=h+9
+        for n,r,crop,cw,ch,html,css,depth in entries:
+            # Small numbered badge is attached only to confidently blank
+            # pixels outside the anchor. Never paint over a bond or glyph.
+            for x0,y0 in ((r.x1+3,r.y0),(r.x0-side-3,r.y0),(r.x0,r.y0-side-3),(r.x0,r.y1+3)):
+                box=pdf.Rect(x0,y0,x0+side,y0+side)
+                if not pdf.Rect(0,0,w,h).contains(box) or any(box.intersects(v) for v in occupied):
+                    continue
+                sample=panel[0].get_pixmap(clip=box,alpha=False).samples
+                if not sample or any(max(sample[k::3])-min(sample[k::3])>20 for k in range(3)):
+                    continue
+                page.draw_rect(box,fill=(1,1,1),color=(.78,.045,.12),width=1.4)
+                badge_size=min(size*.72,(side-4)/(len(str(n))*.6))
+                tw=pdf.get_text_length(str(n),fontsize=badge_size)
+                page.insert_text(pdf.Point(box.x0+(side-tw)/2,box.y0+(side+badge_size*.65)/2),str(n),fontsize=badge_size,color=(.78,.045,.12))
+                occupied.append(box)
+                break
+            page.draw_line(pdf.Point(gutter,y-2),pdf.Point(key_w-gutter,y-2),color=(.85,.85,.85),width=.6)
+            page.insert_text((gutter,y+size),str(n),fontsize=size,color=(.78,.045,.12))
+            page.insert_image(pdf.Rect(40,y,40+cw,y+ch),pixmap=crop,keep_proportion=True)
+            spare,_=page.insert_htmlbox(pdf.Rect(48+cw,y,key_w-gutter,y+depth-2),html,css=css,archive=archive,scale_low=1)
+            if spare<0:
+                raise ValueError("figure key label cannot fit")
+            y+=depth
+        _figure_glyph_check(page)
+        return page.get_pixmap(alpha=False).tobytes("png")
+
+
+def _verify_source_pixels(page,pixels,allowed=()):
+    """Verify the original visual content, not its extracted text.
+    Only the explicitly checked empty target rectangles may differ."""
+    import numpy as np
+    actual=page.get_pixmap(alpha=False)
+    if (actual.width,actual.height)!=(pixels.width,pixels.height):
+        raise ValueError("figure source size changed")
+    before=np.frombuffer(pixels.samples,dtype=np.uint8).reshape(pixels.height,pixels.width,3)
+    after=np.frombuffer(actual.samples,dtype=np.uint8).reshape(pixels.height,pixels.width,3)
+    changed=np.max(np.abs(before.astype(np.int16)-after.astype(np.int16)),axis=2)>3
+    for rect in allowed:
+        r=rect.irect
+        changed[max(0,r.y0-1):min(pixels.height,r.y1+1),max(0,r.x0-1):min(pixels.width,r.x1+1)]=False
+    if np.any(changed):
+        raise ValueError("figure source visual content changed")
+
+
 def _localized_crop(pixels, raw):
     """Add smaller Arabic to empty space on any of the 4 sides around each label."""
+    from arabic_style import font_css, science_markup
     labels=json.loads(raw)
     if not isinstance(labels,list) or not 1<=len(labels)<=40:
         raise ValueError("labels")
     with pdf.open() as panel:
         p=panel.new_page(width=pixels.width,height=pixels.height)
         p.insert_image(p.rect,pixmap=pixels)
-        originals=[_figure_box(label["box"],pixels,anchor=True) for label in labels]
+        validated=_dedupe_figure_labels(labels,pixels)
+        labels=[v[0] for v in validated]
+        originals=[v[1] for v in validated]
         occupied=list(originals)
+        archive=pdf.Archive()
+        css_font=font_css(archive)
         unresolved=[]
+        annotated=[]
         for label,original in zip(labels,originals):
             text=label["text"]
-            if not isinstance(text,str) or len(text)>220 or not re.search(r"[\u0621-\u064a]",text):
+            if not isinstance(text,str) or len(text)>220 or any(c in text for c in ("\ufffd","\x00","□")) or not re.search(r"[\u0621-\u064a]",text):
                 raise ValueError("invalid label")
             hint=None
             if "target" in label and label["target"] is not None:
@@ -378,17 +504,20 @@ def _localized_crop(pixels, raw):
                 size=min(30,original.height*.62,r.height*.75)
                 if original.get_area()>.22*pixels.width*pixels.height:
                     size=min(size,16)
-                if size<5:
+                if size<12:
                     continue
-                spare,_=p.insert_htmlbox(r,'<div dir="rtl">'+escape(text)+"</div>",
-                        css=f"div {{margin:0;color:{fg};font-size:{size}pt;line-height:1.05}}",
-                        scale_low=.60)
+                spare,_=p.insert_htmlbox(r,'<div dir="rtl">'+science_markup(text)+"</div>",
+                        css=css_font+f"\ndiv {{margin:0;color:{fg};font-size:{size}pt;line-height:1.05}}",
+                        archive=archive,scale_low=1)
                 if spare>=0:
                     occupied.append(r)
+                    annotated.append(r)
                     placed=True
                     break
             if not placed:
                 unresolved.append((original,text))
+        _figure_glyph_check(p)
+        _verify_source_pixels(p,pixels,annotated)
         if not unresolved:
             return p.get_pixmap(alpha=False).tobytes("png")
         # Preserve successful placements. For crowded labels, use individual
@@ -401,14 +530,14 @@ def _localized_crop(pixels, raw):
         def measure(entries):
             measured=[]
             for r,text in sorted(entries,key=lambda v:(v[0].y0+v[0].y1)/2):
-                size=max(7,min(26,r.height*.62))
+                size=max(14,min(26,r.height*.62))
                 # Multiline anchors must not use their total block height as
                 # the font size. Preserve readable, smaller callout text.
                 if r.get_area()>.22*w*h:
                     size=min(size,16)
-                html='<div dir="rtl">'+escape(text)+"</div>"
-                css=f"div {{margin:0;color:#111;font-size:{size}pt;line-height:1.05}}"
-                more,filled=pdf.Story(html,user_css=css).place(pdf.Rect(0,0,available,2000))
+                html='<div dir="rtl">'+science_markup(text)+"</div>"
+                css=css_font+f"\ndiv {{margin:0;color:#111;font-size:{size}pt;line-height:1.05}}"
+                more,filled=pdf.Story(html,user_css=css,archive=archive).place(pdf.Rect(0,0,available,2000))
                 if more:
                     raise ValueError("individual side label cannot fit")
                 measured.append((r,html,css,max(18,filled[3]+6)))
@@ -419,6 +548,7 @@ def _localized_crop(pixels, raw):
         with pdf.open() as expanded:
             q=expanded.new_page(width=w+2*gutter,height=H)
             q.show_pdf_page(pdf.Rect(gutter,top,gutter+w,top+h),panel,0)
+            plans=[]
             for entries,is_left in ((left,True),(right,False)):
                 end=12
                 remaining=sum(v[3]+4 for v in entries)
@@ -429,12 +559,22 @@ def _localized_crop(pixels, raw):
                     end=y+depth+4
                     x0=8 if is_left else gutter+w+12
                     box=pdf.Rect(x0,y,x0+available,y+depth)
-                    spare,_=q.insert_htmlbox(box,html,css=css,scale_low=1)
+                    spare,_=q.insert_htmlbox(box,html,css=css,archive=archive,scale_low=1)
                     if spare<0:
                         raise ValueError("individual side label cannot fit")
                     origin=pdf.Point(box.x1 if is_left else box.x0,(box.y0+box.y1)/2)
                     anchor=pdf.Point(gutter+(r.x0 if is_left else r.x1),top+(r.y0+r.y1)/2)
-                    _draw_label_arrow(q,origin,anchor)
+                    plans.append((origin,anchor,r))
+            # Check geometry before drawing. A leader may not cross a second
+            # leader or pass through another source-label rectangle.
+            for i,(a,b,r) in enumerate(plans):
+                if _leader_crosses_ink(a,b,pixels,gutter,top) or any(_segment_crosses(a,b,c,d) for c,d,_ in plans[i+1:]) or any(
+                    _line_hits_box(a,b,t+pdf.Rect(gutter,top,gutter,top))
+                    for t in originals if t!=r):
+                    return _numbered_figure_key(panel,pixels,unresolved,occupied,archive,css_font)
+            for a,b,_ in plans:
+                _draw_label_arrow(q,a,b)
+            _figure_glyph_check(q)
             return q.get_pixmap(alpha=False).tobytes("png")
 
 
