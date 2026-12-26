@@ -2394,3 +2394,48 @@ with pdf.open() as source:
     assert not any(t=="1" for _,t in rows),rows
     assert any("alkene is favoured." in t for _,_,t in _document_blocks(page)),_document_blocks(page)
 print("LOW_MARGIN_SUBSCRIPT_SYMBOL_BULLET_AND_BOLD_WRAP_PASS")
+
+
+# Every visible non-Arabic input character is routed to a font which
+# actually contains it; uncommon maths are not in a fixed regex whitelist.
+from arabic_style import unsupported_glyphs, _glyph_family, styled_paragraph
+from pdf_preservation import _source_symbol_map, _normalized_translation, _glyph_reason
+broad="فواصل , . ; شحنة ⁺Br و CH₂=CH₂ ⇒ α ∲ ⨌ ⏞ 𝛿 ℏ ℃ ⟂ ∞ ≤ ≥ ← → ⋯ ⦿ ±"
+assert not unsupported_glyphs(broad),unsupported_glyphs(broad)
+assert _glyph_family("⏞")=="AcademicMath" or _glyph_family("⏞") is not None
+with pdf.open() as d:
+    page=d.new_page(width=800,height=200)
+    archive=pdf.Archive()
+    html=styled_paragraph(broad,(0,16,False,False,False,0),[])
+    spare,_=page.insert_htmlbox(pdf.Rect(20,20,780,160),html,css=font_css(archive),archive=archive,scale_low=1)
+    assert spare>=0
+    assert not any(c[1]==0 for span in page.get_texttrace() for c in span["chars"]
+                   if c[0] not in (9,10,13,32,8204,8205,8206,8207))
+    assert "⁺Br" in page.get_text().replace("\n","").replace("\u200e","")
+# Only the same actual original PUA glyph from a verified Symbol span
+# is converted. A custom-font code must never be guessed.
+class SymbolPage:
+    def get_text(self,*a,**kw):
+        return {"blocks":[{"lines":[{"spans":[
+            {"font":"ABCDEF+SymbolMT","text":"\uf02c\uf064\uf0b7"},
+            {"font":"Wingdings","text":"\uf021"}]}]}]}
+mapping=_source_symbol_map(SymbolPage())
+assert mapping=={"\uf02c":",","\uf064":"δ","\uf0b7":"•"},mapping
+assert _normalized_translation("العربية \uf02c \uf064","source \uf02c \uf064",mapping)=="العربية , δ"
+assert _glyph_reason(_normalized_translation("ترجمة \uf021","source \uf021",mapping))=="unsupported_glyph_U+F021"
+assert _glyph_reason(_normalized_translation("ترجمة \uf064","different source",mapping))=="unsupported_glyph_U+F064"
+with pdf.open() as source:
+    pg=source.new_page(width=595,height=842)
+    pg.insert_text((50,100),"First paragraph is independent.")
+    pg.insert_text((50,160),"Second paragraph is independent.")
+    state=MixedElementState(source)
+    wanted=state.expected["1"]["text"]
+    assert len(wanted)==2,wanted
+    a,b=list(wanted)
+    state.ingest(json.dumps({"pages":{"1":{"text":{a:"ترجمة سليمة للفكرة الأولى",b:"ترجمة الفكرة الثانية \uf021"},"figures":{}}}},ensure_ascii=False))
+    assert state.missing()=={"1":{"text":[b],"figures":[]}}
+    assert state.missing_reasons()["1"]["text"][b]=="unsupported_glyph_U+F021"
+    state.ingest(json.dumps({"pages":{"1":{"text":{b:"ترجمة سليمة للفكرة الثانية"},"figures":{}}}},ensure_ascii=False),state.missing())
+    assert not state.missing()
+    assert state.data["1"]["text"][a]=="ترجمة سليمة للفكرة الأولى"
+print("GENERAL_FONT_COVERAGE_LEGACY_SYMBOL_AND_SCOPED_GLYPH_REPAIR_PASS")
