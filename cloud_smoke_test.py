@@ -1769,3 +1769,30 @@ with tempfile.TemporaryDirectory() as tmp:
         assert arabic_spans
         assert all(r.x0>=min(x[0] for x in limits)-1 and r.x1<=max(x[1] for x in limits)+1 for r in arabic_spans)
 print("NATIVE_WIDE_HEADING_FLOW_AND_COLUMN_BOUNDS_PASS")
+
+
+# Intake regression: no local page ceiling; still reject corrupt or encrypted PDFs.
+from documents import scan_pages
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    for count in (1,20,21,36,101):
+        path=d/f"source-{count}.pdf"
+        with pdf.open() as doc:
+            for i in range(count):
+                doc.new_page().insert_text((72,80),"Readable page")
+            doc.save(path)
+        assert scan_pages(path)==(count,[])
+    encrypted=d/"encrypted.pdf"
+    with pdf.open() as doc:
+        doc.new_page()
+        doc.save(encrypted,encryption=pdf.PDF_ENCRYPT_AES_256,owner_pw="owner-test",user_pw="user-test")
+    corrupt=d/"corrupt.pdf"
+    corrupt.write_bytes(b"not a PDF")
+    for path in (encrypted,corrupt):
+        try:
+            scan_pages(path)
+        except (ValueError,RuntimeError):
+            pass
+        else:
+            raise AssertionError(f"Unexpected acceptance of {path.name}")
+print("UNLIMITED_LOCAL_PAGE_COUNT_PASS")
