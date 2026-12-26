@@ -1674,3 +1674,40 @@ with tempfile.TemporaryDirectory() as d:
     assert job["remote_stop_status"]=="cancelled"
     assert json.loads((d/"background-ocr.json").read_text())["id"]=="known-interaction"
 print("BACKGROUND_CONFIRMED_ID_CANCEL_NO_REPLAY_PASS")
+
+# Native A4 badge background and safe cross-page continuation. No model calls.
+from pdf_preservation import _native_badges, _plain_badge_flow
+from PIL import Image
+from io import BytesIO
+with tempfile.TemporaryDirectory() as tmp:
+    tmp=Path(tmp)
+    bg=BytesIO()
+    Image.new("RGB",(300,60),(214,225,237)).save(bg,format="PNG")
+    with pdf.open() as source:
+        for n in range(2):
+            page=source.new_page(width=595,height=842)
+            page.insert_image(pdf.Rect(65,95,245,131),stream=bg.getvalue())
+            page.insert_text((75,117),("First heading" if n==0 else "Next heading"),
+                             fontname="hebo",fontsize=14,color=(1,0,0))
+            page.insert_text((65,155),("Body sentence." if n==0 else "Different body sentence."),fontsize=12)
+            page.insert_text((65,190),("A fresh line." if n==0 else "Another separate line."),fontsize=12)
+            assert len(_native_badges(page))==1
+        assert all(_plain_badge_flow(page,()) for page in source)
+        payload={"pages":{str(i):{"text":{"1":"عنوان أول" if i==1 else "عنوان تال",
+                         "2":"الجملة الأولى","3":"سطر جديد"},"figures":{}} for i in (1,2)}}
+        assert all(len(_document_layout(page)[2])==3 for page in source)
+        raw=document_reply_html(json.dumps(payload,ensure_ascii=False),source)
+        source.save(tmp/"badge-source.pdf")
+    render_preserved_translation(raw,tmp/"badge-source.pdf",tmp/"badge-out.pdf",2,strict_pairs=True)
+    with pdf.open(tmp/"badge-out.pdf") as output:
+        assert len(output)==1
+        page=output[0]
+        assert "First heading" in page.get_text() and "Next heading" in page.get_text()
+        red_ar=[pdf.Rect(s["bbox"]) for b in page.get_text("dict")["blocks"] for l in b.get("lines",[])
+                for s in l["spans"] if s["color"]==0xff0000 and re.search(r"[\u0621-\u064a]",s["text"])]
+        assert len(red_ar)>=2
+        shapes=[pdf.Rect(i["bbox"]) for i in page.get_image_info()]
+        assert all(any((r&q).get_area()>=.9*r.get_area() for q in shapes) for r in red_ar)
+        found=page.search_for("Next heading")
+        assert found and found[0].y0<page.rect.height*.7
+print("NATIVE_A4_BADGE_AND_CONTINUATION_PASS")
