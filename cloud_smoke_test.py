@@ -2078,3 +2078,68 @@ with tempfile.TemporaryDirectory() as d:
         assert busy.message.replies and ns["active"][202] is job2
     asyncio.run(test_accounts())
 print("OWNER_ALLOWLIST_ACCOUNT_ISOLATION_AND_MIGRATION_PASS")
+
+
+# Native framed scientific diagrams must be copied intact, not sliced where
+# individually positioned atom labels happen to share a baseline. Word-style
+# wrapping with trailing alignment spaces is not a new paragraph.
+from pdf_preservation import _framed_vector_regions, _verbatim_source, MixedElementState
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    with pdf.open() as source:
+        page=source.new_page(width=595,height=842)
+        frame=pdf.Rect(110,80,480,220)
+        page.draw_rect(frame,color=(0,0,0),width=1.5)
+        page.draw_line((190,140),(230,140),color=(0,0,0),width=1)
+        page.draw_line((190,144),(230,144),color=(0,0,0),width=1)
+        page.draw_line((240,133),(275,110),color=(0,0,0),width=1)
+        page.insert_text((165,146),"H2C",fontsize=12)
+        page.insert_text((232,146),"CH",fontsize=12)
+        page.insert_text((277,112),"CH3",fontsize=12)
+        page.insert_text((210,185),"1-propene",fontsize=12)
+        page.insert_text((180,130),"1",fontsize=8,color=(1,0,0))
+        page.insert_text((245,130),"2",fontsize=8,color=(1,0,0))
+        # An orthogonal grid must not be classified as a vector diagram.
+        table=pdf.Rect(110,600,480,690)
+        page.draw_rect(table,color=(0,0,0))
+        page.draw_line((295,600),(295,690))
+        page.draw_line((110,645),(480,645))
+        page.insert_text((125,630),"First column",fontsize=12)
+        page.insert_text((310,630),"Second column",fontsize=12)
+        # Separate PDF text blocks, but three actual paragraphs.
+        lines=[
+            "Boiling point rises as the number of carbon atoms increases",
+            "and the intermolecular forces become stronger between them",
+            "until the chain requires more energy to separate molecules.",
+            "Solubility depends on the interaction of these compounds with",
+            "the solvent.                                                    ",
+            "Notice: The carbon bond changes the electron distribution in",
+            "the molecule."
+        ]
+        for j,line in enumerate(lines):
+            page.insert_text((70,260+24*j),line,fontsize=14)
+        regions=_framed_vector_regions(page)
+        assert len(regions)==1 and regions[0].contains(frame),regions
+        _,bands,blocks=_document_layout(page)
+        assert blocks[0][2]=="1-propene" and bands[blocks[0][0]-1][0].contains(frame),blocks
+        assert [next(t for _,_,t in blocks if t.startswith(prefix)) for prefix in
+                ("Boiling point","Solubility","Notice:")]==[
+                    " ".join(s.strip() for s in lines[:3]),
+                    " ".join(s.strip() for s in lines[3:5]),
+                    " ".join(s.strip() for s in lines[5:])],blocks
+        # Table rows still remain normal text entries, never absorbed.
+        assert any("First column" in t for _,_,t in blocks)
+        state=MixedElementState(source)
+        state.ingest(json.dumps({"pages":{"1":{"text":{
+            key:"ترجمة عربية كاملة للنص العلمي المذكور في المستند" for key in state.expected["1"]["text"]
+        },"figures":{}}}},ensure_ascii=False))
+        assert not state.missing(),state.missing()
+        raw=state.html()
+        source.save(d/"native.pdf")
+    render_preserved_translation(raw,d/"native.pdf",d/"translated.pdf",1,strict_pairs=True)
+    with pdf.open(d/"translated.pdf") as output:
+        # The full chemical frame and individual paths still exist in the
+        # output; the translation is not a substitute for the vector graphic.
+        assert any("1-propene" in p.get_text() and "H2C" in p.get_text() and "CH3" in p.get_text()
+                   for p in output), "missing source diagram content"
+print("NATIVE_VECTOR_FRAME_AND_WRAPPED_PARAGRAPH_PASS")
