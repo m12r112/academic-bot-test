@@ -2237,3 +2237,52 @@ with pdf.open() as doc, pdf.open() as out:
         lambda part:_part_html(part,doc,2,archive,registered,{}),(),flow=carry)
     assert len(out)==1 and all(t in out[0].get_text() for t in ("First source paragraph.","Next original paragraph."))
 print("NATIVE_A4_SPARSE_CONTINUATION_TAIL_REUSE_PASS")
+
+
+# The source label may be a large multiline explanation (not a proposed
+# painting area). A bounded source anchor is safe; the target stays strict.
+from html_translation import _figure_box, _localized_crop
+with pdf.open() as graphic:
+    page=graphic.new_page(width=710,height=284)
+    page.draw_line((90,80),(240,120),width=2)
+    page.draw_line((240,120),(380,80),width=2)
+    page.insert_text((30,220),"A multiline explanation about this diagram.",fontsize=18,color=(1,0,0))
+    page.insert_text((30,243),"Keep the source text and graphic unchanged.",fontsize=18,color=(1,0,0))
+    page.insert_text((30,266),"Add the corresponding Arabic explanation.",fontsize=18,color=(1,0,0))
+    pix=page.get_pixmap(alpha=False)
+    box=[48,720,970,985]
+    assert _figure_box(box,pix,anchor=True).get_area()>.22*pix.width*pix.height
+    try:_figure_box(box,pix)
+    except ValueError:pass
+    else:raise AssertionError("oversized target accepted")
+    row={"text":"شرح علمي يوضح فكرة الرسم ويجب أن يحافظ على النص الأصلي بموضعه مع إضافة الترجمة العربية المناسبة.","box":box}
+    png=_localized_crop(pix,json.dumps([row],ensure_ascii=False))
+    assert pdf.Pixmap(png).width>=pix.width
+    source_png=pix.tobytes("png")
+with tempfile.TemporaryDirectory() as d, pdf.open() as doc:
+    d=Path(d)
+    page=doc.new_page(width=595,height=842)
+    page.insert_text((72,100),"The following scientific figure illustrates the mechanism.",fontsize=12)
+    page.insert_image(pdf.Rect(100,180,500,340),stream=source_png)
+    page.insert_image(pdf.Rect(100,400,500,560),stream=source_png)
+    doc.set_metadata({"keywords":"academic-ocr-rebuilt:99"})
+    state=MixedElementState(doc)
+    text={n:"ترجمة علمية أكاديمية صحيحة للنص السابق" for n in state.expected["1"]["text"]}
+    assert state.expected["1"]["figures"]=={"1","2"}
+    invalid={**row,"box":[48,720,1100,985]}
+    first={"pages":{"1":{"text":text,"figures":{"1":[row],"2":[invalid]}}}}
+    state.ingest(json.dumps(first,ensure_ascii=False))
+    assert state.missing()=={"1":{"text":[],"figures":["2"]}},state.missing()
+    assert state.missing_reasons()["1"]["figures"]["2"]=="invalid_label_bounds"
+    assert state.data["1"]["text"]==text
+    correction={"pages":{"1":{"text":{},"figures":{"2":[row]}}}}
+    state.ingest(json.dumps(correction,ensure_ascii=False),state.missing())
+    assert not state.missing()
+    raw=state.html()
+    assert _check_sections(_parts(raw,1)[0],doc)==()
+    doc.save(d/"wide-label.pdf")
+    render_preserved_translation(raw,d/"wide-label.pdf",d/"out.pdf",1,strict_pairs=True)
+    with pdf.open(d/"out.pdf") as result:
+        assert any(p.get_images() for p in result)
+        assert any("scientific figure" in p.get_text() for p in result)
+print("LARGE_SOURCE_LABEL_DISTINCT_TARGET_AND_SCOPED_IMAGE_PREFLIGHT_PASS")
