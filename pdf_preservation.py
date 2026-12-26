@@ -74,6 +74,21 @@ def _norm_chrome(text):
     return cleaned
 
 
+def _adjacent_numeric_fragment(rect,text,lines):
+    """A digit attached to a neighbouring baseline is a source glyph,
+    even in the lower margin. Do not strip scientific subscripts as folios."""
+    if not text.isdecimal():
+        return False
+    for q,t in lines:
+        if not t or q==rect or t.isdecimal():
+            continue
+        overlap=min(rect.y1,q.y1)-max(rect.y0,q.y0)
+        gap=max(0,rect.x0-q.x1,q.x0-rect.x1)
+        if overlap>=.25*min(rect.height,q.height) and gap<=max(5,min(rect.height,q.height)*.65):
+            return True
+    return False
+
+
 def _running_chrome(doc):
     """Detect running headers/footers repeated across pages in top/bottom margins."""
     if doc is None or len(doc)<2:
@@ -83,11 +98,13 @@ def _running_chrome(doc):
     for pg in doc:
         h=pg.rect.height
         seen=set()
+        line_rects=[(pdf.Rect(line["bbox"]), "".join(v["text"] for v in line["spans"]).strip())
+                    for block in pg.get_text("dict",flags=pdf.TEXTFLAGS_TEXT)["blocks"] for line in block.get("lines",[])]
         for block in pg.get_text("dict",flags=pdf.TEXTFLAGS_TEXT)["blocks"]:
             for line in block.get("lines",[]):
                 r=pdf.Rect(line["bbox"])&pg.rect
                 t="".join(x["text"] for x in line["spans"]).strip()
-                if r.is_empty or not t:
+                if r.is_empty or not t or _adjacent_numeric_fragment(r,t,line_rects):
                     continue
                 if r.y1<=h*.22:
                     zone="top"
@@ -277,6 +294,8 @@ def _generic_bands(page):
     # Remove Word's leading alignment spaces when a native label sits on
     # the same baseline as body text; otherwise the body sorts before the label.
     trim=bool(_native_badges(page))
+    line_rects=[(pdf.Rect(line["bbox"]), "".join(v["text"] for v in line["spans"]).strip())
+                for block in page.get_text("dict",flags=pdf.TEXTFLAGS_TEXT)["blocks"] for line in block.get("lines",[])]
     for block in page.get_text("rawdict" if trim else "dict",flags=pdf.TEXTFLAGS_TEXT)["blocks"]:
         for line in block.get("lines",[]):
             r=pdf.Rect(line["bbox"])&page.rect
@@ -294,9 +313,10 @@ def _generic_bands(page):
                 t="".join(x["text"] for x in line["spans"]).strip()
             if r.is_empty or not t:
                 continue
-            if (r.y0>h*.87 or r.y1<h*.1) and t.isdecimal():
+            adjacent_digit=_adjacent_numeric_fragment(r,t,line_rects)
+            if (r.y0>h*.87 or r.y1<h*.1) and t.isdecimal() and not adjacent_digit:
                 continue
-            if chrome:
+            if chrome and not adjacent_digit:
                 zone="top" if r.y1<=h*.22 else ("bottom" if r.y0>=h*.86 else None)
                 if zone and (zone,_norm_chrome(t)) in chrome:
                     continue
@@ -514,7 +534,7 @@ class TranslationCheck(PilotFailure):
         self.pages=tuple(pages)
 
 
-_LIST_START=re.compile(r"^\s*(?:(?P<num>\d{1,3})\s*(?:[.)]\s*|-\s+)(?=\D)|(?P<bullet>[-•●▪–—.]\s*)(?=[A-Za-z]))")
+_LIST_START=re.compile(r"^\s*(?:(?P<num>\d{1,3})\s*(?:[.)]\s*|-\s+)(?=\D)|(?P<bullet>[-•●▪–—.\uf0b7]\s*)(?=[A-Za-z]))")
 _ABBR=re.compile(r"(?i)(?:\b(?:Dr|Prof|Mr|Mrs|Ms|St|Fig|Eq|No|vs|etc|al|approx|Ref|Vol|p|pp)|\b(?:e\.g|i\.e|[A-Z]))\.$")
 
 def _sentence_ends(text):
@@ -534,6 +554,15 @@ def _heading_flags(page,bands):
         flags.append(bool(inside) and len(t)<=100 and not _LIST_START.match(t)
                      and not t.rstrip().endswith((".","?","!"))
                      and all((s["flags"]&16) for s in inside))
+    # Bold prose can wrap. A line ending in an unfinished clause followed
+    # by a lower-case continuation is not a heading merely because it is bold.
+    for i in range(len(bands)-1):
+        r,t=bands[i]
+        q,next_text=bands[i+1]
+        if (flags[i] and next_text[:1].islower() and not _LIST_START.match(next_text)
+                and -3<=q.y0-r.y1<=max(9,r.height*.85) and abs(q.x0-r.x0)<=35
+                and (len(t.split())>=8 or re.search(r"\b(?:is|are|was|were|be|been|a|an|the|of|to|in|with|and|or|for|that|as|by|from|than|which|because|may|can|will|should|must|would|has|have|had)$",t.strip(),re.I))):
+            flags[i]=False
     return flags
 
 
@@ -686,6 +715,8 @@ def _paragraph_groups(page,bands,atomic=()):
             # Wrapped lines often span nearly the whole paragraph width.
             # A completed short line, visible paragraph gap or heading ends it.
             complete=bool(_sentence_ends(old) and _sentence_ends(old)[-1]==len(old.rstrip()))
+            syntactic_continuation=(not complete and t[:1].islower() and abs(r.x0-previous.x0)<=35
+                                    and bool(re.search(r"\b(?:is|are|was|were|be|been|a|an|the|of|to|in|with|and|or|for|that|as|by|from|than|which|because|may|can|will|should|must|would|has|have|had)$",old.strip(),re.I)))
             # Word PDFs may store every wrapped visual line as its own block,
             # with trailing alignment spaces far beyond the real prose margin.
             # Infer a robust right edge from full-width lines in this column.
@@ -712,8 +743,8 @@ def _paragraph_groups(page,bands,atomic=()):
             if same_badge:
                 groups[-1]=(a,i,old+" "+t)
                 continue
-            if (-max(3,r.height*.25)<=gap<=max(9,r.height*.85) and (x_ok or continued_label) and not marker and not _LOCANT.match(t)
-                    and (not explicit_break or continued_label) and not starts_label and not headings[i] and not headings[a]
+            if (-max(3,r.height*.25)<=gap<=max(9,r.height*.85) and (x_ok or continued_label or syntactic_continuation) and not marker and not _LOCANT.match(t)
+                    and (not explicit_break or continued_label or syntactic_continuation) and not starts_label and not headings[i] and not headings[a]
                     and not _immutable(old) and not _immutable(t)
                     and not (complete and (short_line or gap>max(4,r.height*.42)))
                     and not (prev_marker and (short_line or not native_portrait) and gap>max(7,r.height*.55))):
@@ -1236,9 +1267,9 @@ def _with_list_marker(html,english):
     if not match:
         return html
     # Remove a generated leading marker once, then add the original marker.
-    html=re.sub(r"^(\s*(?:<(?:p|div|span|strong|b|h[1-4])\b[^>]*>\s*)*)(?:[\d\u0660-\u0669]{1,3}\s*[.)\-]|[-•●▪–—.])\s*",r"\1",html,count=1)
+    html=re.sub(r"^(\s*(?:<(?:p|div|span|strong|b|h[1-4])\b[^>]*>\s*)*)(?:[\d\u0660-\u0669]{1,3}\s*[.)\-]|[-•●▪–—.\uf0b7])\s*",r"\1",html,count=1)
     marker=(match["num"].translate(str.maketrans("0123456789","٠١٢٣٤٥٦٧٨٩"))+"." if match["num"] else
-            ("-" if match["bullet"].strip()=="." else match["bullet"].strip()))
+            ("-" if match["bullet"].strip()=="." else "•" if match["bullet"].strip()=="\uf0b7" else match["bullet"].strip()))
     prefix="<span>"+escape(marker)+"\u200f</span> "
     if re.match(r"\s*<p\b",html,re.I):
         return re.sub(r"(<p\b[^>]*>)",lambda m:m[0]+prefix,html,count=1,flags=re.I)
@@ -2142,7 +2173,7 @@ def render_preserved_translation(raw,source_path,destination,count,*,original_pa
         protected_blank=set()
         for i,part in enumerate(parts,1):
             base=original[i-1]
-            if _blank_sheet(base):
+            if i<count and _blank_sheet(base) and any(not _blank_sheet(original[k]) for k in range(i,count)):
                 protected_blank.add(len(output))
             compact=bool(strict_pairs and (_plain_badge_flow(source[i-1],figures.get(i,()))
                          or _compact_figure_flow(source[i-1],figures.get(i,()))))
