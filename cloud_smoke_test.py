@@ -105,6 +105,9 @@ with tempfile.TemporaryDirectory() as d:
 from types import SimpleNamespace
 import base64, time
 from token_usage import LEGACY_FIELDS
+from gemini_service import call_with_service_retry as probe_retry
+class Probe503(Exception):
+    code=503
 from pdf_preservation import _document_blocks, _immutable
 with tempfile.TemporaryDirectory() as d:
     d=Path(d)
@@ -114,11 +117,14 @@ with tempfile.TemporaryDirectory() as d:
     data=source.tobytes()
     args=[]
     scopes=[]
+    retry_waits=[]
     class MockClient:
         def __init__(self, **kwargs):
             self.interactions=SimpleNamespace(create=self.create)
         def create(self, **kwargs):
             args.append(kwargs)
+            if len(args)%4:
+                raise Probe503()
             # Use the actual source index, not a schema which repeats every ID.
             payload={"pages":{str(i):{"text":{str(k):"انتقال الحرارة"
                         for k,(_,_,t) in enumerate(_document_blocks(source[i-1]),1) if not _immutable(t)},
@@ -135,7 +141,7 @@ with tempfile.TemporaryDirectory() as d:
     ns={"ROOT":d,"DATA":d,"pdf":pdf,"json":json,"re":re,"base64":base64,"time":time,
         "os":SimpleNamespace(environ={"GEMINI_TRANSLATION_MODEL":"gemini-helium","GEMINI_API_KEY":"synthetic"}),
         "genai":local_genai,"reserve":lambda *a:None,"limits_file":lambda *a:(),
-        "call_with_service_retry":lambda fn,**kw:fn(),"register_429":lambda *a:None,
+        "call_with_service_retry":lambda fn,**kw:probe_retry(fn,sleep=retry_waits.append,**kw),"register_429":lambda *a:None,
         "record_usage":record_usage,"model_result":lambda a,b:{"status":a.status,"codes":[],"max_output_tokens":b}}
     ns["csv"]=csv
     exec(compile(ast.Module(body=[funcs["document_response_schema"], funcs["model_request"],
@@ -160,6 +166,7 @@ with tempfile.TemporaryDirectory() as d:
         source.new_page().insert_text((72,120),f"Additional source page {i}")
     assert ns["document_response_schema"](source)==schema
     source.close()
+    assert len(args)==8 and retry_waits==[30,60,120]*2
     # 2 x (600*1.50 + 400*.075 + 3000*7.50) / million.
     report=ns["token_report"](job)
     assert "$0.04686" in report and "مخزّن: 800" in report and "مقاطع الإخراج: 2" in report
@@ -545,18 +552,21 @@ with tempfile.TemporaryDirectory() as d:
     (d/"prompts").mkdir()
     (d/"prompts"/"ocr.txt").write_text("test prompt")
     calls=[]
+    retry_waits=[]
     class OcrClient:
         def __init__(self,**kw):
             self.interactions=SimpleNamespace(create=self.create)
         def create(self,**kw):
             calls.append(kw)
+            if len(calls)%4:
+                raise Probe503()
             return SimpleNamespace(status="completed",output_text='{"pages":[{"page":1,"lines":[],"visuals":[]}]}',
                                    usage={"total_input_tokens":1,"total_output_tokens":1})
         def close(self): pass
     ns={"ROOT":d,"DATA":d,"pdf":pdf,"json":json,"re":re,"base64":base64,"time":time,
         "os":SimpleNamespace(environ={"GEMINI_OCR_MODEL":"gemini-helium","GEMINI_API_KEY":"synthetic"}),
         "genai":SimpleNamespace(Client=OcrClient,types=SimpleNamespace(HttpOptions=lambda **k:k,HttpRetryOptions=lambda **k:k)),
-        "reserve":lambda *a:None,"limits_file":lambda *a:(),"call_with_service_retry":lambda fn,**kw:fn(),
+        "reserve":lambda *a:None,"limits_file":lambda *a:(),"call_with_service_retry":lambda fn,**kw:probe_retry(fn,sleep=retry_waits.append,**kw),
         "register_429":lambda *a:None,"record_usage":lambda *a,**kw:None,
         "model_result":lambda a,b:{"status":a.status,"codes":[],"max_output_tokens":b}}
     exec(compile(ast.Module(body=[funcs["model_request"]],type_ignores=[]),"ocr-provider-smoke","exec"),ns)
@@ -569,7 +579,9 @@ with tempfile.TemporaryDirectory() as d:
     assert "pages" in ns["model_request"](job,b"synthetic","ocr",1,ocr_pages=[4])
     assert "generation_config" not in calls[-1] and "response_format" not in calls[-1]
     assert len(list(d.glob("ocr-raw-*.json")))==1
+    assert len(calls)==8 and retry_waits==[30,60,120]*2
 print("OCR_PROVIDER_REQUEST_PASS")
+print("STANDARD_TRANSLATION_AND_OCR_FOUR_503_ATTEMPTS_PASS")
 
 
 # Gemini review: token-limited incomplete responses without usable pages are
