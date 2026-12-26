@@ -1283,11 +1283,11 @@ with tempfile.TemporaryDirectory() as d:
     row={"original":"Hello slide","arabic":"مرحباً بالسلايد","box":[152,125,330,205],"color":"#000000","font_size":40}
     payload={i:{"page":i,"blocks":[row]} for i in (1,2,3)}
     old_render=sb.render_slide_pairs
-    def render(source,temporary,pages):
+    def render(source,temporary,pages,**kwargs):
         renders.append(tuple(sorted(pages)))
         if len(renders)==1:raise SlideCopyCheck({2:"slide_mask_uncertain_b1",3:"slide_geometry_missing_b1"})
         if len(renders)==2:raise SlideCopyCheck({3:"slide_geometry_missing_b1"})
-        return old_render(source,temporary,pages)
+        return old_render(source,temporary,pages,**kwargs)
     def request(j,contents,mode,count,**kw):
         scope=kw.get("repair_pages",())
         def send():
@@ -1304,7 +1304,7 @@ with tempfile.TemporaryDirectory() as d:
         class DeliveryBot:
             async def send_message(self,chat,text,**kw):return None
             async def send_document(self,chat,file,**kw):sent.append((file,kw))
-        ns.update({"asyncio":asyncio,"TelegramError":type("FakeTelegramError",(Exception,),{}),
+        ns.update({"asyncio":asyncio,"time":time,"TelegramError":type("FakeTelegramError",(Exception,),{}),
                    "persist":lambda *a:None,"nnext":lambda gen:next(gen,False),
                    "perform_translation":lambda j,suffix:ns["perform_slide_translation"](j),
                    "token_report":lambda *a,**kw:"TOKEN_REPORT","keyboard":lambda rows,j:rows})
@@ -1319,3 +1319,79 @@ with tempfile.TemporaryDirectory() as d:
         assert list(ns["perform_slide_translation"](job))==[3] and len(calls)==4
     finally:sb.render_slide_pairs=old_render
 print("SLIDE_AUTO_RECOVERY_503_AND_SHRINKING_SCOPE_PASS")
+
+# Passed pairs survive failed render rounds and are reused only for the exact source/reply.
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d); source=d/"source.pdf"
+    with pdf.open() as doc:
+        for _ in range(3):doc.new_page(width=960,height=540).insert_text((150,100),"Hello slide",fontsize=24)
+        doc.save(source)
+    def row(text):
+        return {"original":"Hello slide","arabic":text,"box":[152,125,330,205],"color":"#000000","font_size":40}
+    pages={i:{"page":i,"blocks":[row("مرحباً بالسلايد")]} for i in (1,2,3)}
+    called=[]; progress=[]; old=sb._render_arabic
+    def render_one(page,out,data):
+        called.append(page.number)
+        if page.number==1 and len(called)<=3:
+            raise ValueError("slide_mask_uncertain_b1")
+        return old(page,out,data)
+    try:
+        sb._render_arabic=render_one
+        cache=d/"cache"
+        try:sb.render_slide_pairs(source,d/"result.pdf",pages,cache_dir=cache,progress=lambda *args:progress.append(args))
+        except SlideCopyCheck as exc:assert exc.slide_failures=={2:"slide_mask_uncertain_b1"}
+        else:raise AssertionError("unsafe partial must not be delivered")
+        assert called==[0,1,2] and not (d/"result.pdf").exists()
+        assert len(list(cache.glob("*.pdf")))==2
+        assert progress[-1]==(3,3,2)
+        pages[2]={"page":2,"blocks":[row("أهلاً بالسلايد")]}
+        sb.render_slide_pairs(source,d/"result.pdf",pages,cache_dir=cache)
+        assert called==[0,1,2,1]
+        with pdf.open(source) as orig,pdf.open(d/"result.pdf") as out:
+            assert len(out)==6
+            for i in range(3):
+                assert orig[i].get_pixmap().samples==out[2*i].get_pixmap().samples
+                assert out[2*i+1].get_text().strip()
+        # The finished page is invalidated if its translation changes.
+        pages[1]={"page":1,"blocks":[row("مرحباً بكم")]}
+        sb.render_slide_pairs(source,d/"changed.pdf",pages,cache_dir=cache)
+        assert called==[0,1,2,1,0]
+        # Discarding a corrupt cached PDF must re-render it, not deliver it.
+        for p in cache.glob("3-*.pdf"):p.write_bytes(b"not a PDF")
+        sb.render_slide_pairs(source,d/"recovered.pdf",pages,cache_dir=cache)
+        assert called==[0,1,2,1,0,2]
+        # A different source fingerprint cannot reuse prior validated pairs.
+        with pdf.open(source) as doc:
+            doc.set_metadata({"title":"New source fingerprint"})
+            doc.save(d/"other.pdf")
+        sb.render_slide_pairs(d/"other.pdf",d/"other-out.pdf",pages,cache_dir=cache)
+        assert called==[0,1,2,1,0,2,0,1,2]
+    finally:sb._render_arabic=old
+print("SLIDE_VALIDATED_PAIR_CACHE_ONLY_FAILED_RERENDER_PASS")
+
+# Progress during a still-running worker is emitted without cancellation/re-submission.
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d); updates=[]; calls=[]; sent=[]
+    job={"id":"progress","mode":"translate","slide_copy":True,"pages":(17,[]),"dir":d,"chat":1}
+    class Message:
+        async def edit_text(self,text):updates.append(text)
+    class DeliveryBot:
+        async def send_message(self,*args,**kwargs):return Message()
+        async def send_document(self,*args,**kwargs):sent.append(1)
+    def slow(j,suffix):
+        calls.append(1)
+        j["slide_progress"]="Google تصحح 2 سلايد فقط."
+        time.sleep(.08)
+        yield 17
+    async def fast_wait(tasks,timeout):
+        return await asyncio.wait(tasks,timeout=.02)
+    ns={"asyncio":SimpleNamespace(create_task=asyncio.create_task,to_thread=asyncio.to_thread,wait=fast_wait),
+        "time":time,"TelegramError":type("FakeTelegramError",(Exception,),{}),"persist":lambda *a:None,
+        "nnext":lambda gen:next(gen,False),"perform_translation":slow,
+        "token_report":lambda *a,**kw:"TOKEN_REPORT","keyboard":lambda rows,j:rows}
+    exec(compile(ast.Module(body=[funcs["process"]],type_ignores=[]),"slide-progress","exec"),ns)
+    asyncio.run(ns["process"](DeliveryBot(),job,"translate",suffix="pdf"))
+    assert calls==[1] and sent==[1] and job["stage"]=="done"
+    assert any("Google تصحح 2" in u and "الوقت المنقضي" in u for u in updates)
+    assert updates[-1].startswith("١٠٠٪")
+print("SLIDE_PROGRESS_HEARTBEAT_NO_REPLAY_PASS")
