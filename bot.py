@@ -280,7 +280,7 @@ def document_response_schema(source, pages=None):
     def mapping(value):
         return {"type":"object","additionalProperties":value}
     box={"type":"array","items":{"type":"integer"}}
-    label=obj({"text":{"type":"string"},"box":box,"target":box},("text","box"))
+    label=obj({"text":{"type":"string"},"box":box,"target":box,"label_id":{"type":"integer"}},("text","box"))
     page=obj({"text":mapping({"type":"string"}),
               "figures":mapping({"type":"array","items":label})},("text","figures"))
     return obj({"pages":mapping(page)},("pages",))
@@ -2120,6 +2120,7 @@ if __name__ == "__main__":
         (DATA/"bot-start-status.txt").write_text(safe,encoding="ascii")
         print(safe,flush=True)
         raise SystemExit(1) from None
+
 
 
 
