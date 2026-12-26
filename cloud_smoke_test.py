@@ -2121,7 +2121,7 @@ with tempfile.TemporaryDirectory() as d:
         regions=_framed_vector_regions(page)
         assert len(regions)==1 and regions[0].contains(frame),regions
         _,bands,blocks=_document_layout(page)
-        assert blocks[0][2]=="1-propene" and bands[blocks[0][0]-1][0].contains(frame),blocks
+        assert blocks[0][2]=="0" and bands[blocks[0][0]-1][0].contains(frame),blocks
         assert [next(t for _,_,t in blocks if t.startswith(prefix)) for prefix in
                 ("Boiling point","Solubility","Notice:")]==[
                     " ".join(s.strip() for s in lines[:3]),
@@ -2130,18 +2130,23 @@ with tempfile.TemporaryDirectory() as d:
         # Table rows still remain normal text entries, never absorbed.
         assert any("First column" in t for _,_,t in blocks)
         state=MixedElementState(source)
-        state.ingest(json.dumps({"pages":{"1":{"text":{
+        assert state.expected["1"]["figures"]=={"1"}
+        assert all("1-propene" not in t for t in state.expected["1"]["text"].values())
+        payload={"pages":{"1":{"text":{
             key:"ترجمة عربية كاملة للنص العلمي المذكور في المستند" for key in state.expected["1"]["text"]
-        },"figures":{}}}},ensure_ascii=False))
+        },"figures":{"1":[{"label_id":1,"text":"بروبين","box":[0,0,10,10]}]}}}}
+        state.ingest(json.dumps(payload,ensure_ascii=False))
         assert not state.missing(),state.missing()
+        assert state.data["1"]["figures"]["1"][0]["box"]!=[0,0,10,10]
+        assert "Native figure label IDs" in document_translation_prompt(source)
         raw=state.html()
         source.save(d/"native.pdf")
     render_preserved_translation(raw,d/"native.pdf",d/"translated.pdf",1,strict_pairs=True)
     with pdf.open(d/"translated.pdf") as output:
         # The full chemical frame and individual paths still exist in the
         # output; the translation is not a substitute for the vector graphic.
-        assert any("1-propene" in p.get_text() and "H2C" in p.get_text() and "CH3" in p.get_text()
-                   for p in output), "missing source diagram content"
+        assert any(p.get_images() for p in output), "annotated source figure missing"
+        assert any("Boiling point" in p.get_text() for p in output)
 print("NATIVE_VECTOR_FRAME_AND_WRAPPED_PARAGRAPH_PASS")
 
 # Balanced groups obey the six-sentence cap and never cut a sentence merely
@@ -2162,3 +2167,73 @@ with pdf.open() as source:
     _,_,blocks=_document_layout(page)
     assert [t for _,_,t in blocks]==["One. Two. Three. Four.","Five. Six. Seven."],blocks
 print("BALANCED_SENTENCE_GROUPS_SOFT_WORD_TARGET_PASS")
+
+
+
+# Filled strips from a Word-exported double border form one real graphic,
+# not 24 separate text/image pieces. Gemini supplies individualized labels.
+from pdf_preservation import _vector_label_hints, _relative_box, _compact_figure_flow
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    with pdf.open() as source:
+        page=source.new_page(width=595,height=842)
+        frame=pdf.Rect(110,200,510,430)
+        for inset in (0,3):
+            x0,y0,x1,y1=frame+pdf.Rect(inset,inset,-inset,-inset)
+            for rect in (pdf.Rect(x0,y0,x1,y0+2),pdf.Rect(x0,y1-2,x1,y1),
+                         pdf.Rect(x0,y0+2,x0+2,y1-2),pdf.Rect(x1-2,y0+2,x1,y1-2)):
+                page.draw_rect(rect,color=None,fill=(0,0,0))
+        for x,label in ((180,"1-propene"),(370,"1-butene")):
+            page.draw_line((x,265),(x+25,285),width=1)
+            page.draw_line((x+25,285),(x+50,265),width=1)
+            page.insert_text((x-18,263),"CH3",fontsize=10)
+            page.insert_text((x-24,320),label,fontsize=12)
+        page.insert_text((72,100),"Molecular structure and classification.",fontsize=14)
+        page.insert_text((72,500),"This sentence must follow the graphic.",fontsize=14)
+        regions=_framed_vector_regions(page)
+        assert len(regions)==1 and regions[0].contains(frame),regions
+        figure=_document_figures(source)[1][0]
+        assert figure==regions[0] and _compact_figure_flow(page,[figure])
+        hints=_vector_label_hints(page,figure)
+        assert [label for _,label in hints]==["1-propene","1-butene"],hints
+        state=MixedElementState(source)
+        text={n:"ترجمة النص العلمي بصورة أكاديمية صحيحة" for n in state.expected["1"]["text"]}
+        assert len(text)==2,state.expected
+        def reply(rows):
+            return json.dumps({"pages":{"1":{"text":text,"figures":{"1":rows}}}},ensure_ascii=False)
+        state.ingest(reply([]))
+        assert state.missing()=={"1":{"text":[],"figures":["1"]}}
+        rows=[{"label_id":n,"text":t,"box":[0,0,1,1]} for n,t in enumerate(("بروبين","بيوتين"),1)]
+        state.ingest(reply(rows[:1]))
+        assert state.missing()["1"]["figures"]==["1"]
+        state.ingest(reply(rows))
+        assert not state.missing()
+        assert [r["box"] for r in state.data["1"]["figures"]["1"]]==[_relative_box(a,figure) for a,_ in hints]
+        raw=state.html()
+        assert _check_sections(_parts(raw,1)[0],source)==()
+        source.save(d/"border.pdf")
+    render_preserved_translation(raw,d/"border.pdf",d/"translated.pdf",1,strict_pairs=True)
+    with pdf.open(d/"translated.pdf") as result:
+        assert any(p.get_images() for p in result)
+        assert any("This sentence must follow the graphic." in p.get_text() for p in result)
+print("COMPOSITE_VECTOR_FRAME_GEMINI_LABEL_IDS_AND_LOCKED_CROP_PASS")
+
+# A sparse final continuation sheet can be reused by the next compatible
+# portrait page, even when the previous original page was complex.
+from pdf_preservation import _paired_continuation, _part_html
+with pdf.open() as doc, pdf.open() as out:
+    for t in ("First source paragraph.", "Next original paragraph."):
+        page=doc.new_page(width=595,height=842)
+        page.insert_text((72,120),t,fontsize=14)
+    payload={"pages":{str(i):{"text":{"1":"ترجمة الفقرة العلمية"},"figures":{}} for i in (1,2)}}
+    parts=_parts(document_reply_html(json.dumps(payload,ensure_ascii=False),doc),2)[0]
+    archive=pdf.Archive()
+    registered=set()
+    carry={}
+    assert _paired_continuation(out,doc,doc[0],parts[0],archive,
+        lambda part:_part_html(part,doc,1,archive,registered,{}),(),carry_out=carry)
+    assert len(out)==1 and carry["y"]<300
+    assert _paired_continuation(out,doc,doc[1],parts[1],archive,
+        lambda part:_part_html(part,doc,2,archive,registered,{}),(),flow=carry)
+    assert len(out)==1 and all(t in out[0].get_text() for t in ("First source paragraph.","Next original paragraph."))
+print("NATIVE_A4_SPARSE_CONTINUATION_TAIL_REUSE_PASS")
