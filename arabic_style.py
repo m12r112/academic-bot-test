@@ -6,6 +6,7 @@ from pathlib import Path
 import os
 import re
 from html import escape
+from unicodedata import category, bidirectional
 import pymupdf as pdf
 
 @lru_cache(maxsize=4)
@@ -80,38 +81,119 @@ def _font_faces():
 
 @lru_cache(maxsize=1)
 def _science_faces():
-    # MuPDF's implicit Arabic fallback can render superscript plus as .notdef
-    # even though the source string is correct. Register a font that has it.
-    candidates=(Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-                Path(os.environ.get("WINDIR","C:/Windows"))/"Fonts"/"arial.ttf")
-    regular=next((p for p in candidates if p.is_file()),None)
-    if regular is None:
-        return ()
-    bold=regular.with_name("DejaVuSans-Bold.ttf" if regular.name=="DejaVuSans.ttf" else "arialbd.ttf")
-    return tuple((weight,name,path.read_bytes()) for weight,name,path in
-                 (("normal","AcademicScience.ttf",regular),("bold","AcademicScience-Bold.ttf",bold))
-                 if path.is_file())
+    """Use actual installed font coverage, not a guessed Unicode range."""
+    linux=Path("/usr/share/fonts/truetype")
+    win=Path(os.environ.get("WINDIR","C:/Windows"))/"Fonts"
+    candidates=(
+        ("AcademicScience",linux/"dejavu/DejaVuSans.ttf",linux/"dejavu/DejaVuSans-Bold.ttf"),
+        ("AcademicScience",win/"arial.ttf",win/"arialbd.ttf"),
+        ("AcademicMath",linux/"noto/NotoSansMath-Regular.ttf",None),
+        ("AcademicSymbols",linux/"noto/NotoSansSymbols-Regular.ttf",linux/"noto/NotoSansSymbols-Bold.ttf"),
+        ("AcademicSymbols2",linux/"noto/NotoSansSymbols2-Regular.ttf",None),
+        ("AcademicSymbols",win/"seguisym.ttf",None),
+        ("AcademicLatin",linux/"noto/NotoSans-Regular.ttf",linux/"noto/NotoSans-Bold.ttf"),
+    )
+    result=[]
+    seen=set()
+    for family,regular,bold in candidates:
+        if family in seen or not regular.is_file():
+            continue
+        seen.add(family)
+        for weight,path in (("normal",regular),("bold",bold or regular)):
+            if not path.is_file():
+                path=regular
+            result.append((family,weight,family+("-normal.ttf" if path==regular else "-"+weight+".ttf"),path.read_bytes()))
+    return tuple(result)
 
+@lru_cache(maxsize=1)
+def _coverage_fonts():
+    groups={}
+    for family,weight,name,data in _science_faces():
+        try:
+            groups.setdefault(family,[]).append(pdf.Font(fontbuffer=data))
+        except (ValueError,RuntimeError):
+            continue
+    # Check Arabic regular and bold coverage (keep the existing source style).
+    for family,weight,style,name,data in _font_faces():
+        if style=="normal":
+            groups.setdefault(family,[]).append(pdf.Font(fontbuffer=data))
+    return groups
 
-# Keep mathematical/chemical tokens together in RTL paragraphs; ordinary
-# Arabic runs retain their original font, size, weight and color.
-# A run can contain spaces inside a formula. Direction marks, rather than
-# the HTML dir attribute alone, prevent a leading charge from jumping onto
-# another symbol in MuPDF's RTL layout.
-_SCI_ATOM=r"[A-Za-z0-9α-ωΑ-ΩµμÅ°\u2070-\u209f²³¹\u2100-\u214f\u2190-\u22ff\u27c0-\u27ef\u27f0-\u27ff\u2900-\u2aff±×÷=+−∓<>/%^.,:;()\[\]{}-]"
-_SCI_RUN=re.compile(_SCI_ATOM+r"+(?:[ \t]+"+_SCI_ATOM+r"+)*")
-_SCI_MARK=re.compile(r"[α-ωΑ-ΩµμÅ°\u2070-\u209f²³¹\u2100-\u214f\u2190-\u22ff\u27c0-\u27ff\u2900-\u2aff±×÷=+−∓<>]|\d[-,](?=[A-Za-z\d])")
+@lru_cache(maxsize=8192)
+def _glyph_family(char,arabic=False):
+    groups=_coverage_fonts()
+    preferred=("AcademicSans","AcademicSerif") if arabic else (
+        "AcademicScience","AcademicMath","AcademicSymbols","AcademicSymbols2","AcademicLatin")
+    for family in (*preferred,*groups):
+        fonts=groups.get(family,())
+        if fonts and all(font.has_glyph(ord(char),fallback=False) for font in fonts):
+            return family
+    return None
+
+def _arabic_char(c):
+    u=ord(c)
+    return 0x0600<=u<=0x06ff or 0x0750<=u<=0x077f or 0x08a0<=u<=0x08ff or 0xfb50<=u<=0xfdff or 0xfe70<=u<=0xfeff
+
+# Only intentional invisible characters are exempt. A private-use glyph or
+# literal replacement character is never guessed or silently dropped.
+_INVISIBLE=frozenset(" \t\n\r\u00a0\u00ad\u061c\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u2060\ufeff")
+
+def unsupported_glyphs(text):
+    result=set()
+    for c in text:
+        if c in _INVISIBLE:
+            continue
+        if c=="\ufffd" or category(c) in {"Cc","Co","Cn","Cs"} or not _glyph_family(c,_arabic_char(c)):
+            result.add(ord(c))
+    return tuple(sorted(result))
+
+def _font_run(text,arabic=False):
+    chunks=[]
+    current=None
+    buf=[]
+    def finish():
+        if not buf:
+            return
+        escaped=escape("".join(buf))
+        chunks.append(('<span style="font-family:'+current+'">'+escaped+'</span>') if current else escaped)
+        buf.clear()
+    for c in text:
+        family=_glyph_family(c,arabic) if c not in _INVISIBLE else current
+        if arabic and family in {"AcademicSans","AcademicSerif"}:
+            # Keep the requested native Arabic face whenever it covers text.
+            both=_coverage_fonts()
+            if all(both.get(f) and all(font.has_glyph(ord(c),fallback=False) for font in both[f])
+                   for f in ("AcademicSans","AcademicSerif")):
+                family=None
+        if family!=current:
+            finish();current=family
+        buf.append(c)
+    finish()
+    return "".join(chunks)
+
+# The complete non-Arabic run is isolated LTR only if it contains Latin,
+# a number or a mathematical symbol. Punctuation alone inherits RTL.
+_NON_ARABIC=re.compile(r"[^\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff\ufb50-\ufdff\ufe70-\ufeff\n]+")
 
 def science_markup(text):
     chunks=[]
     cursor=0
-    for m in _SCI_RUN.finditer(text):
-        if not _SCI_MARK.search(m[0]) and not re.fullmatch(r"\d+(?:,\d+)*-",m[0]):
-            continue
-        chunks.append(escape(text[cursor:m.start()]).replace("\n","<br>"))
-        chunks.append('<span dir="ltr" style="font-family:AcademicScience,sans-serif">\u200e'+escape(m[0])+'\u200e</span>')
+    for m in _NON_ARABIC.finditer(text):
+        chunks.append(_font_run(text[cursor:m.start()],True).replace("\n","<br>"))
+        value=m[0]
+        # Preserve surrounding spaces outside the LTR run to avoid moving
+        # sentence commas and separators into the formula.
+        middle=value.strip()
+        if not middle:
+            chunks.append(escape(value));cursor=m.end();continue
+        lead=value[:len(value)-len(value.lstrip())]
+        tail=value[len(value.rstrip()):]
+        formatted=_font_run(middle)
+        if any(bidirectional(c) in {"L","EN"} or category(c)=="Sm" for c in middle):
+            formatted='<span dir="ltr">\u200e'+formatted+'\u200e</span>'
+        chunks.append(escape(lead)+formatted+escape(tail))
         cursor=m.end()
-    chunks.append(escape(text[cursor:]).replace("\n","<br>"))
+    chunks.append(_font_run(text[cursor:],True).replace("\n","<br>"))
     return "".join(chunks)
 
 
@@ -121,10 +203,10 @@ def font_css(archive):
         if not archive.has_entry(name):
             archive.add((data,name))
         css.append(f"@font-face {{font-family:{family};font-weight:{weight};font-style:{style};src:url({name});}}")
-    for weight,name,data in _science_faces():
+    for family,weight,name,data in _science_faces():
         if not archive.has_entry(name):
             archive.add((data,name))
-        css.append(f"@font-face {{font-family:AcademicScience;font-weight:{weight};src:url({name});}}")
+        css.append(f"@font-face {{font-family:{family};font-weight:{weight};src:url({name});}}")
     return "\n".join(css)
 
 
