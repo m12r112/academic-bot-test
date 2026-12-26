@@ -55,31 +55,95 @@ def _span_style(span):
 def _norm_box(page,r):
     return [max(0,min(1000,round(v/d*1000))) for v,d in zip(r,(page.rect.width,page.rect.height,page.rect.width,page.rect.height))]
 
+def _text_template(page):
+    """A selectable-text slide over one demonstrably decorative light background."""
+    if page.rotation or not native_words(page):
+        return False
+    infos=page.get_image_info(xrefs=True)
+    if len(infos)!=1:
+        return False
+    info=infos[0]; xref=info["xref"]
+    if not xref or (pdf.Rect(info["bbox"])&page.rect).get_area()<.98*page.rect.get_area():
+        return False
+    log=page.get_bboxlog()
+    images=[i for i,(kind,_,*rest) in enumerate(log) if kind=="fill-image"]
+    if len(images)!=1 or any(t["seqno"]<=images[0] or t.get("opacity",1)<=0 or t.get("type",0)==3
+                             for t in page.get_texttrace()):
+        return False
+    # Only plain text templates: no content figures, panels, or table lines.
+    # Allow a full-page background and thin horizontal edge decorations.
+    for drawing in page.get_drawings():
+        r=drawing["rect"]&page.rect
+        if r.get_area()>=.98*page.rect.get_area():
+            continue
+        if not (r.width>=.60*page.rect.width and r.height<=.07*page.rect.height
+                and (r.y0<=.08*page.rect.height or r.y0>=.85*page.rect.height)):
+            return False
+    doc=page.parent
+    cache=getattr(doc,"_academic_template_images",None)
+    if cache is None:
+        cache={};doc._academic_template_images=cache
+    if xref not in cache:
+        try:
+            pix=pdf.Pixmap(doc,xref)
+            if pix.alpha or pix.n not in (1,3):
+                cache[xref]=False
+            else:
+                im=Image.frombytes("L" if pix.n==1 else "RGB",(pix.width,pix.height),pix.samples).convert("RGB")
+                # Reject patterned artwork, diagrams, and strong text contrast.
+                # Check a small thumbnail for abrupt transitions as well as
+                # the original luminance range; OCR only checks for text.
+                a=np.asarray(im)
+                small=np.asarray(im.resize((36,27),Image.Resampling.BOX),dtype=float)
+                smooth=(a.min()>=160 and int(a.max())-int(a.min())<=95 and
+                        np.max(np.abs(np.diff(small,axis=0)))<=12 and
+                        np.max(np.abs(np.diff(small,axis=1)))<=12)
+                cache[xref]=bool(smooth and not any(conf>=65 and len(word)>=2
+                    for word,_,_,conf in raster_words(a,page.rect)))
+        except (ValueError,RuntimeError,OSError):
+            cache[xref]=False
+    return cache[xref]
+
+
 def native_plan(page):
-    """Authoritative paragraph/style blocks from visible digital-only pages."""
-    if page.get_image_info() or page.rotation or not native_words(page):
+    """Authoritative paragraph/style blocks from visible digital text."""
+    template=_text_template(page) if page.get_image_info() else False
+    if (page.get_image_info() and not template) or page.rotation or not native_words(page):
         return []
     plan=[]
     for block in page.get_text("dict",flags=pdf.TEXTFLAGS_DICT & ~pdf.TEXT_PRESERVE_IMAGES)["blocks"]:
         lines=block.get("lines",[])
-        fragments=[]
-        for line in lines:
-            for span in line["spans"]:
-                value=span["text"]
-                if not value.strip():continue
-                style=_span_style(span)
-                if (fragments and all(fragments[-1]["style"][k]==style[k] for k in ("color","bold","italic","serif"))
-                        and abs(fragments[-1]["style"]["size"]-style["size"])<=.8):
-                    fragments[-1]["text"]+=" "+value.strip()
-                else:
-                    fragments.append({"style_id":len(fragments)+1,"text":value.strip(),"style":style})
-        if not fragments:continue
-        original=" ".join(x["text"] for x in fragments)
-        if not words(original):continue
-        r=pdf.Rect(block["bbox"])
-        if r.is_empty:continue
-        plan.append({"source_id":len(plan)+1,"original":original,"box":_norm_box(page,r),
-                     "pdf_block":block.get("number"),"fragments":fragments})
+        groups=[list(enumerate(lines))]
+        if template and pdf.Rect(block["bbox"]).get_area()>.65*page.rect.get_area():
+            # A dense text box can span nearly the entire slide. Give each
+            # small section its own source ID instead of rejecting its geometry.
+            groups=[]
+            for i,line in enumerate(lines):
+                if not groups or len(groups[-1])>=5:
+                    groups.append([])
+                groups[-1].append((i,line))
+        for group in groups:
+            fragments=[]
+            r=pdf.Rect()
+            for _,line in group:
+                r|=pdf.Rect(line["bbox"])
+                for span in line["spans"]:
+                    value=span["text"]
+                    if not value.strip():continue
+                    style=_span_style(span)
+                    if (fragments and all(fragments[-1]["style"][k]==style[k] for k in ("color","bold","italic","serif"))
+                            and abs(fragments[-1]["style"]["size"]-style["size"])<=.8):
+                        fragments[-1]["text"]+=" "+value.strip()
+                    else:
+                        fragments.append({"style_id":len(fragments)+1,"text":value.strip(),"style":style})
+            if not fragments:continue
+            if not template:r=pdf.Rect(block["bbox"])
+            original=" ".join(x["text"] for x in fragments)
+            if not words(original) or r.is_empty:continue
+            entry={"source_id":len(plan)+1,"original":original,"box":_norm_box(page,r),
+                   "pdf_block":block.get("number"),"fragments":fragments}
+            if template:entry["pdf_lines"]=[i for i,_ in group]
+            plan.append(entry)
     return plan
 
 def _source_guides(source,chosen):
@@ -598,7 +662,7 @@ def _layout_blocks(page,payload):
             else:b["runs"]=[]
             size=b.get("font_size")
             if type(size) not in (int,float) or not 5<=float(size)<=200:
-                raise ValueError("slide_text_fit")
+                raise ValueError(f"slide_font_size_b{i}")
         result.append((r,b))
     if guided and seen!=set(plan):raise ValueError("slide_native_map")
     return result
@@ -753,6 +817,28 @@ def _local_target(page,rect,b,plain):
         target.y1+=min(7,rect.height*.25)
     return target&page.rect
 
+def _template_target(page,target,source,others):
+    """Keep Arabic clear of the original template's horizontal decorations."""
+    q=pdf.Rect(target)
+    previous=max((r.y1+1 for r in others if r.y1<=source.y0+1),default=page.rect.y0)
+    following=min((r.y0-1 for r in others if r.y0>=source.y1-1),default=page.rect.y1)
+    for drawing in page.get_drawings():
+        r=drawing["rect"]&page.rect
+        if r.get_area()>=.98*page.rect.get_area() or (q&r).is_empty:
+            continue
+        candidates=[]
+        for lo,hi in ((previous,r.y0-1),(r.y1+1,following)):
+            if hi<=lo:continue
+            height=min(q.height,hi-lo)
+            top=max(lo,min(q.y0,hi-height))
+            candidate=pdf.Rect(q.x0,top,q.x1,top+height)
+            candidates.append(candidate)
+        if candidates:
+            q=max(candidates,key=lambda c:(c.height>=q.height-.5,
+                (c&source).get_area(),c.height,-abs(c.y0-q.y0)))
+    return q
+
+
 def _background_color(image,rect,page_rect,preferred):
     preferred=_normalize_color(preferred)
     x0,y0,x1,y1=_pixels(rect,image.shape,page_rect)
@@ -810,9 +896,10 @@ def _render_arabic(page,out,payload):
     scale=min(2.0,2200/max(page.rect.width,page.rect.height))
     pm=page.get_pixmap(matrix=pdf.Matrix(scale,scale),colorspace=pdf.csRGB,alpha=False)
     image=np.array(Image.frombytes("RGB",(pm.width,pm.height),pm.samples))
-    plain=plain_native(page)
+    template=_text_template(page) if page.get_image_info() else False
+    plain=plain_native(page) or template
     native=native_words(page)
-    native_only=bool(native) and not page.get_image_info() and not page.rotation
+    native_only=bool(native) and (not page.get_image_info() or template) and not page.rotation
     detected=native if native_only else raster_words(image,page.rect)
     if not native_only:
         # The OCR engine supplies positions, not translation. Native words
@@ -823,8 +910,9 @@ def _render_arabic(page,out,payload):
         plan={b["source_id"]:b for b in native_plan(page)}
         located=[];used=set()
         for rect,b in rows:
-            blockno=plan[b["source_id"]]["pdf_block"]
-            indexes=[i for i,w in enumerate(detected) if w[2][0]==blockno]
+            entry=plan[b["source_id"]];blockno=entry["pdf_block"]
+            line_ids=entry.get("pdf_lines")
+            indexes=[i for i,w in enumerate(detected) if w[2][0]==blockno and (line_ids is None or w[2][1] in line_ids)]
             used.update(indexes)
             located.append((rect,b,[detected[i][1] for i in indexes]))
     else:
@@ -922,13 +1010,22 @@ def _render_arabic(page,out,payload):
         rendered=b
         glyphs=None
         collision_seen=False
+        integrity_failed=False
         # Prefer the source style. Some serif Arabic fonts expose ligatures
         # incorrectly when extracting PDF text. Fall back locally to the
         # Arabic sans face only if the requested face fails text integrity.
         attempts=[(target,scale_low,size)]
         others=[r for r,other,_ in adjusted if other is not b]
+        obstacles=[d["rect"]&page.rect for d in page.get_drawings()
+                   if (d["rect"]&page.rect).get_area()<.98*page.rect.get_area()] if template else []
+        if template:
+            target=_template_target(page,target,rect,others)
+            attempts=[(target,scale_low,size)]
         separated=_separate_native_target(target,rect,others)
         expanded=_expanded_native_target(page,separated,rect,others,image,b.get("align")=="center")
+        if template:
+            separated=_template_target(page,separated,rect,others)
+            expanded=_template_target(page,expanded,rect,others)
         smaller=max(.55,min(1,9/size))
         if native_only and not plain and b.get("align")=="center" and expanded.width>target.width*1.15:
             attempts.insert(0,(expanded,scale_low,size))
@@ -940,8 +1037,13 @@ def _render_arabic(page,out,payload):
         tries=[(*attempt,False) for attempt in attempts]
         if b.get("_slide_short_center_label"):
             tries=[(*attempt,True) for attempt in attempts]+tries
+        # A mixed-style block may have serif runs even when its base
+        # face is sans. Change the family on every run, not only the block;
+        # preserve its actual words, color, bold and italic.
+        sans={**b,"serif":False,"runs":[{**r,"serif":False} for r in b.get("runs",[])]}
+        candidates=(b,sans) if b.get("serif") or any(r.get("serif") for r in b.get("runs",[])) else (b,)
         for attempt_target,attempt_scale,attempt_size,single_line in tries:
-            for candidate in (b,{**b,"serif":False}) if b.get("serif") else (b,):
+            for candidate in candidates:
                 with pdf.open() as probe:
                     trial=probe.new_page(width=attempt_target.width,height=attempt_target.height)
                     spare,_=trial.insert_htmlbox(trial.rect,_text_story(candidate,attempt_size,archive),scale_low=attempt_scale)
@@ -952,6 +1054,7 @@ def _render_arabic(page,out,payload):
                     expected=Counter(_compact(b["arabic"]))
                     actual=Counter(_compact(trial.get_text()))
                     if any(actual[c]<n for c,n in expected.items()):
+                        integrity_failed=True
                         continue
                     pix=trial.get_pixmap(matrix=pdf.Matrix(2,2),alpha=True)
                     alpha=np.frombuffer(pix.samples,dtype=np.uint8).reshape(pix.height,pix.width,pix.n)[:,:,-1]>16
@@ -963,7 +1066,8 @@ def _render_arabic(page,out,payload):
                         xs=np.flatnonzero(alpha[band].any(axis=0))
                         glyphs.append(pdf.Rect(attempt_target.x0+xs[0]/2,attempt_target.y0+band[0]/2,
                                                attempt_target.x0+(xs[-1]+1)/2,attempt_target.y0+(band[-1]+1)/2))
-                    if (not glyphs or any((g&v).get_area()>.16*min(g.get_area(),v.get_area())
+                    if (not glyphs or any((g&r).get_area()>.5 for g in glyphs for r in obstacles)
+                            or any((g&v).get_area()>.16*min(g.get_area(),v.get_area())
                             for g in glyphs for v in drawn if v.get_area()>0)
                             or any((g&q).get_area()>.15*g.get_area() for g in glyphs
                                    for q,other in rows if other is not b and other.get("keep",False))):
@@ -975,14 +1079,15 @@ def _render_arabic(page,out,payload):
                     break
             if glyphs is not None:break
         if glyphs is None:
-            raise ValueError("slide_text_overlap" if collision_seen else "slide_text_fit")
+            reason="slide_text_overlap" if collision_seen else "slide_text_integrity" if integrity_failed else "slide_text_fit"
+            raise ValueError(f"{reason}_b{b['_slide_block_index']}")
         if not glyphs or any((g&v).get_area()>.16*min(g.get_area(),v.get_area()) for g in glyphs for v in drawn if v.get_area()>0):
             raise ValueError("slide_text_overlap")
         if any((g&q).get_area()>.15*g.get_area() for g in glyphs for q,other in rows if other is not b and other.get("keep",False)):
             raise ValueError("slide_text_overlap")
         spare,_=dest.insert_htmlbox(target,_text_story(rendered,size,archive),scale_low=scale_low)
         if spare<0:
-            raise ValueError("slide_text_fit")
+            raise ValueError(f"slide_text_fit_b{b['_slide_block_index']}")
         drawn.extend(glyphs)
     if not AR.search(normalize("NFKC",dest.get_text())):
         raise ValueError("slide_text_missing")
@@ -1039,7 +1144,7 @@ def render_slide_pairs(source_path,destination,pages,*,cache_dir=None,source_dig
             prefix=None
             if cache_dir is not None:
                 # Only reuse pairs previously accepted for this exact source and reply.
-                key=hashlib.sha256(("slide-pair-v1\n"+source_digest+"\n"+json.dumps(pages[i],sort_keys=True,ensure_ascii=False)).encode("utf-8")).hexdigest()
+                key=hashlib.sha256(("slide-pair-v2\n"+source_digest+"\n"+json.dumps(pages[i],sort_keys=True,ensure_ascii=False)).encode("utf-8")).hexdigest()
                 prefix=cache_dir/f"{i}-{key}"
                 restored=False
                 for has_text in (True,False):
