@@ -14,7 +14,8 @@ class BackgroundStopped(Exception):
     pass
 
 
-def follow_translation(api, checkpoint, source, submit, *, pause=time.sleep, max_polls=8):
+def follow_translation(api, checkpoint, source, submit, *, pause=time.sleep, max_polls=8, check=lambda:None):
+    check()
     fingerprint=hashlib.sha256(source).hexdigest()
     try:
         with checkpoint.open("x",encoding="ascii") as out:
@@ -42,6 +43,7 @@ def follow_translation(api, checkpoint, source, submit, *, pause=time.sleep, max
     for i in range(max_polls):
         if i:
             pause(15)
+        check()
         try:
             current=api.get(id=interaction_id,api_version="v1beta",timeout=12)
         except Exception as error:
