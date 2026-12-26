@@ -152,7 +152,14 @@ with tempfile.TemporaryDirectory() as d:
         raw=ns["model_request"](job,data,"translate",2,repair_pages=scope)
         call=args[-1]
         assert call["generation_config"]=={"max_output_tokens":65536,"thinking_level":"medium"}
-        assert base64.b64decode(call["input"][0]["data"])==data
+        attached=base64.b64decode(call["input"][0]["data"])
+        if scope is None:
+            assert attached==data
+        else:
+            with pdf.open(stream=attached,filetype="pdf") as sub:
+                assert len(sub)==1 and "Thermal equilibrium" in sub[0].get_text()
+            assert "original page IDs [2]" in call["input"][1]["text"]
+            assert 'Context-only source page 1: Heat transfer' in call["input"][1]["text"]
         schema=call["response_format"]["schema"]
         assert schema==ns["document_response_schema"](source,(1,2))
         assert schema==ns["document_response_schema"](source,(2,))
@@ -167,6 +174,8 @@ with tempfile.TemporaryDirectory() as d:
     assert ns["document_response_schema"](source)==schema
     source.close()
     assert len(args)==8 and retry_waits==[30,60,120]*2
+    with (d/"token_usage.csv").open(encoding="utf-8",newline="") as f:
+        assert [int(row["source_pages"]) for row in csv.DictReader(f)]==[2,1]
     # 2 x (600*1.50 + 400*.075 + 3000*7.50) / million.
     report=ns["token_report"](job)
     assert "$0.04686" in report and "مخزّن: 800" in report and "مقاطع الإخراج: 2" in report
@@ -1796,3 +1805,60 @@ with tempfile.TemporaryDirectory() as d:
         else:
             raise AssertionError(f"Unexpected acceptance of {path.name}")
 print("UNLIMITED_LOCAL_PAGE_COUNT_PASS")
+
+
+# A 36-page mixed order: retain accepted page sections after a failed correction,
+# and resume with only the two still-rejected original page IDs.
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    source=d/"source.pdf"
+    with pdf.open() as doc:
+        for i in range(1,37):doc.new_page().insert_text((72,240),f"Thermal equilibrium lecture {i}")
+        doc.set_metadata({"keywords":"academic-ocr-rebuilt:1,2,3"})
+        doc.save(source)
+    (d/"prepared.pdf").write_bytes(source.read_bytes())
+    job={"id":"scope36","mode":"translate","pages":(36,[0,1,2]),"dir":d,"file":source}
+    calls=[]
+    missing=(3,5,8,9,13)
+    def mock_request(j, contents, mode, count, **kwargs):
+        scope=kwargs.get("repair_pages")
+        calls.append(scope)
+        rejected=missing if scope is None else (9,13) if scope==missing else ()
+        with pdf.open(stream=contents,filetype="pdf") as doc:
+            payload={"pages":{str(i):{"text":{str(k):"" if i in rejected else "التوازن الحراري"
+                       for k,(_,_,t) in enumerate(_document_blocks(doc[i-1]),1) if not _immutable(t)},
+                       "figures":{}} for i in (scope or range(1,37))}}
+            return document_reply_html(json.dumps(payload,ensure_ascii=False),doc)
+    ns={"json":json,"re":re,"pdf":pdf,"hashlib":hashlib,"model_request":mock_request}
+    selected=[funcs[name] for name in ("recover_translation_pages","perform_translation")]
+    selected.append(next(v for v in bot_tree.body if isinstance(v,ast.ClassDef) and v.name=="ModelIncomplete"))
+    exec(compile(ast.Module(body=selected,type_ignores=[]),"scope36","exec"),ns)
+    try:
+        list(ns["perform_translation"](job,"pdf"))
+    except PilotFailure as e:
+        assert str(e)=="content_missing" and tuple(e.pages)==(9,13),str(e)
+    else:
+        raise AssertionError("Incomplete translation was accepted")
+    checkpoint=json.loads((d/"translation-partial.json").read_text(encoding="utf-8"))
+    assert set(map(int,checkpoint["pages"]))==set(range(1,37))-{9,13}
+    assert list(ns["perform_translation"](job,"pdf"))==[36]
+    assert calls==[None,missing,(9,13)],calls
+    assert (d/"translation-html.pdf").is_file() and not (d/"translation-partial.json").exists()
+print("A4_REPAIR_RETAINS_34_OF_36_PAGES_PASS")
+
+# Mixed cost report: per scanned page, including two OCR replies, not per whole PDF.
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    ns={"DATA":d,"csv":csv,"json":json,"re":re}
+    exec(compile(ast.Module(body=[funcs["token_report"]],type_ignores=[]),"mixed-cost","exec"),ns)
+    job={"id":"mixed","mode":"translate","pages":(36,[0,1,2]),"dir":d}
+    for stage,pages,nums in [("translation",36,(20000,10000,5000,35000)),("translation",5,(3000,1000,500,4500)),
+                              ("ocr",3,(1000,2000,1000,4000)),("ocr",1,(1000,2000,1000,4000))]:
+        usage=dict(zip(("total_input_tokens","total_output_tokens","total_thought_tokens","total_tokens"),nums))
+        usage.update({"total_cached_tokens":0,"initial_input_tokens":nums[0]})
+        record_usage(d/"token_usage.csv",job["id"],stage,"gemini-helium",1,usage,pages)
+    report=ns["token_report"](job,interrupted=True)
+    assert "الترجمة (36 صفحة): 39,500 توكن" in report and "OCR (3 صفحة): 8,000 توكن" in report,report
+    assert "79.2 د.ع (26.4/صفحة)" in report,report
+    assert len(report)<1024,report
+print("MIXED_USAGE_SEPARATE_COST_PER_SCANNED_PAGE_PASS")
