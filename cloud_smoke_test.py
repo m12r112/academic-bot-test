@@ -1395,3 +1395,73 @@ with tempfile.TemporaryDirectory() as d:
     assert any("Google تصحح 2" in u and "الوقت المنقضي" in u for u in updates)
     assert updates[-1].startswith("١٠٠٪")
 print("SLIDE_PROGRESS_HEARTBEAT_NO_REPLAY_PASS")
+
+# Digital text over a genuinely decorative full-page image must not be mistaken
+# for raster labels. Preserve the artwork and exclude actual illustrated pages.
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d); src=d/"template.pdf"; bg=Image.new("RGB",(720,540))
+    for y in range(540):
+        tone=250-y//12
+        ImageDraw.Draw(bg).line((0,y,719,y),fill=(tone,tone,tone))
+    buf=BytesIO();bg.save(buf,format="PNG");background=buf.getvalue()
+    with pdf.open() as doc:
+        p=doc.new_page(width=720,height=540)
+        p.insert_image(p.rect,stream=background)
+        p.draw_rect(pdf.Rect(50,0,670,28),color=None,fill=(.7,0,0))
+        p.draw_rect(pdf.Rect(50,486,670,488),color=None,fill=(.7,0,0))
+        p.insert_text((25,80),"Cells:",fontname="tibo",fontsize=22,color=(1,0,0))
+        p.insert_text((95,80),"salts and cells",fontname="tiro",fontsize=22)
+        q=doc.new_page(width=720,height=540)
+        q.insert_image(q.rect,stream=background)
+        q.insert_text((25,80),"Visible text",fontsize=20)
+        q.insert_image(pdf.Rect(100,100,400,400),stream=background)
+        r=doc.new_page(width=720,height=540)
+        r.insert_text((25,80),"Hidden text",fontsize=20)
+        r.insert_image(r.rect,stream=background)
+        doc.save(src)
+    with pdf.open(src) as doc:
+        assert sb._text_template(doc[0]) and not sb._text_template(doc[1]) and not sb._text_template(doc[2])
+        plan=sb.native_plan(doc[0])
+        blocks=[]
+        for e in plan:
+            fragments=e["fragments"];base=fragments[0]["style"]
+            # Lam-alef and lam-hamza combinations in both styled runs.
+            values=["الخلايا:" if f["text"].startswith("Cells") else "الأملاح والخلايا" for f in fragments]
+            runs=[{**f["style"],"style_id":f["style_id"],"original":f["text"],"arabic":a} for f,a in zip(fragments,values)] if len(fragments)>1 else []
+            blocks.append({**base,"original":e["original"],"arabic":" ".join(values),"box":e["box"],
+                           "font_size":base["size"]*1000/540,"source_id":e["source_id"],"runs":runs})
+        assert any(len(e["fragments"])>1 for e in plan)
+        with pdf.open() as out:
+            assert sb._render_arabic(doc[0],out,{"blocks":blocks})
+            text=out[0].get_text()
+            from collections import Counter
+            assert not (Counter(sb._compact("".join(b["arabic"] for b in blocks)))-Counter(sb._compact(text)))
+            spans=[sp for b in out[0].get_text("dict")["blocks"] for l in b.get("lines",[]) for sp in l["spans"]]
+            assert any(sp["color"]==0xff0000 and sp["flags"]&16 for sp in spans)
+            assert any(sp["color"]==0 for sp in spans)
+            assert "Cells" not in text
+print("SLIDE_DECORATIVE_BACKGROUND_NATIVE_MIXED_FONT_FALLBACK_PASS")
+
+# Local PDF text extraction failure cannot be repaired by repeating the model.
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d);src=d/"source.pdf"
+    with pdf.open() as doc:
+        doc.new_page(width=720,height=540).insert_text((25,80),"Text")
+        doc.save(src)
+    calls=[]; old=sb.render_slide_pairs
+    def fail(*args,**kwargs):raise SlideCopyCheck({1:"slide_text_integrity_b1"})
+    def request(j,contents,mode,count,**kw):
+        calls.append(kw)
+        return '{"pages":[{"page":1,"blocks":[]}]}'
+    try:
+        sb.render_slide_pairs=fail
+        ns={"pdf":pdf,"json":json,"hashlib":hashlib,"model_request":request}
+        exec(compile(ast.Module(body=[funcs["perform_slide_translation"]],type_ignores=[]),"local-integrity","exec"),ns)
+        job={"id":"local","mode":"translate","slide_copy":True,"pages":(1,[]),"dir":d,"file":src}
+        try:list(ns["perform_slide_translation"](job))
+        except SlideCopyCheck as e:assert e.slide_failures=={1:"slide_text_integrity_b1"}
+        else:raise AssertionError("corrupt PDF must not be delivered")
+        assert calls==[{}] and not (d/"translation-html.pdf").exists()
+        assert (d/"slide-copy-response.json").exists()
+    finally:sb.render_slide_pairs=old
+print("SLIDE_LOCAL_TEXT_INTEGRITY_NO_PROVIDER_REPLAY_PASS")
