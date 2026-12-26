@@ -10,7 +10,7 @@ from statistics import median
 import pymupdf as pdf
 
 from html_translation import (PRINT_STYLE, _parts, _part_html, _text,
-                              page_design, slide_originals, source_figures, _localized_crop, _label_list, _figure_bounds)
+                              page_design, slide_originals, source_figures, _localized_crop, _label_list, _figure_bounds, figure_label_reason)
 from html_pilot import MODEL_END, PilotFailure
 from documents import slide_layout, is_reconstructed_page, mixed_rebuilt
 from arabic_style import font_css, style_runs, block_style, style_css, styled_paragraph, unsupported_glyphs
@@ -1177,9 +1177,9 @@ class MixedElementState:
                     if valid:
                         try:
                             _localized_crop(pix,json.dumps(rows,ensure_ascii=False))
-                        except (ValueError,TypeError,RuntimeError,KeyError,IndexError):
+                        except (ValueError,TypeError,RuntimeError,KeyError,IndexError) as exc:
                             valid=False
-                            reason="label_layout"
+                            reason=figure_label_reason(exc)
                 if valid:
                     # An explicit [] is legitimate only when the model has
                     # inspected the indexed image and found no labels.
@@ -1401,11 +1401,11 @@ def _figure_additions(part,base,figures,*,keep_unlabeled=False):
         pix=base.get_pixmap(clip=r,matrix=pdf.Matrix(2,2),alpha=False)
         try:
             png=_localized_crop(pix,raw) if names else pix.tobytes("png")
-        except (ValueError,TypeError,RuntimeError,KeyError,IndexError):
+        except (ValueError,TypeError,RuntimeError,KeyError,IndexError) as exc:
             page=str(base.number+1)
             error=TranslationCheck("image_missing",(base.number+1,))
             error.missing_elements={page:{"text":[],"figures":[str(n)]}}
-            error.missing_reasons={page:{"text":{},"figures":{str(n):"label_layout"}}}
+            error.missing_reasons={page:{"text":{},"figures":{str(n):figure_label_reason(exc)}}}
             raise error from None
         expanded=bool(png and (pdf.Pixmap(png).width>pix.width+3 or pdf.Pixmap(png).height>pix.height+3))
         if png and mixed_rebuilt(base.parent) and len(png)>500000:
