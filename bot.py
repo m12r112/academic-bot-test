@@ -903,6 +903,7 @@ def perform_mixed_element_translation(j,source,destination):
     """Repair missing elements, not already verified paragraphs or figures."""
     from gemini_service import check_cancelled
     from pdf_preservation import MixedElementState, TranslationCheck, render_preserved_translation
+    import time as repair_time
     contents=source.read_bytes()
     fingerprint=hashlib.sha256(contents).hexdigest()
     count=j["pages"][0]
@@ -936,6 +937,10 @@ def perform_mixed_element_translation(j,source,destination):
             staged=target.with_suffix(".next")
             staged.write_text(json.dumps({"fingerprint":fingerprint,"scope":scope,"raw":raw,"partial":partial},ensure_ascii=False),encoding="utf-8")
             staged.replace(target)
+            if scope is not None:
+                # Preserve each correction reply, not only the latest replay file.
+                history=j["dir"]/f"translation-elements-repair-{repair_time.time_ns()}.json"
+                history.write_bytes(target.read_bytes())
             state.ingest(raw,scope,partial)
             save()
 
@@ -971,6 +976,7 @@ def perform_mixed_element_translation(j,source,destination):
             j["translation_repair_failed"]=True
             error=TranslationCheck("content_missing",tuple(map(int,missing)))
             error.missing_elements=missing
+            error.missing_reasons=state.missing_reasons()
             raise error
         check_cancelled(j)
         j["failure_phase"]="pdf_render"
@@ -1557,6 +1563,10 @@ async def process(bot, j, kind, suffix=None, single=None):
             if getattr(error,"missing_elements",None):
                 details="؛ ".join(f"{p}: نص {v['text']}، صور {v['figures']}" for p,v in error.missing_elements.items())
                 notice+="\nالعناصر الناقصة (معرّفات الفقرات والصور): "+details[:500]
+            if getattr(error,"missing_reasons",None):
+                reasons="؛ ".join(f"{page}/{kind}/{key}: {reason}" for page,fields in error.missing_reasons.items()
+                                  for kind,items in fields.items() for key,reason in items.items())
+                notice+="\nسبب الرفض: "+reasons[:600]
             try:
                 (j["dir"]/"translation-check.json").write_text(
                     json.dumps({"result":code if code in {"html_incomplete","html_page","image_missing","content_missing","pdf_overflow","pdf_integrity","running_margin"} else "other",
