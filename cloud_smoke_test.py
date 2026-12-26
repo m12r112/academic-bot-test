@@ -1374,7 +1374,7 @@ with tempfile.TemporaryDirectory() as d:
     d=Path(d); updates=[]; calls=[]; sent=[]
     job={"id":"progress","mode":"translate","slide_copy":True,"pages":(17,[]),"dir":d,"chat":1}
     class Message:
-        async def edit_text(self,text):updates.append(text)
+        async def edit_text(self,text,**kw):updates.append(text)
     class DeliveryBot:
         async def send_message(self,*args,**kwargs):return Message()
         async def send_document(self,*args,**kwargs):sent.append(1)
@@ -1568,3 +1568,109 @@ with tempfile.TemporaryDirectory() as d:
     assert "erythropoietin" in notice and "slide_native_mapping_local" in notice
     assert opts["reply_markup"]==[[("الدعم لهذا الطلب","help")]]
 print("SLIDE_LOCAL_FAILURE_SUPPORT_NO_RETRY_BUTTON_PASS")
+
+# Both translation and OCR have a 2-second heartbeat with a job-scoped stop
+# button. Invoke the actual callback while a slow worker is still running.
+from gemini_service import ProcessingCancelled,check_cancelled,job_sleep
+from threading import Event
+for kind in ("translate","ocr"):
+    with tempfile.TemporaryDirectory() as d:
+        d=Path(d); updates=[]; sent=[]; calls=[]; persisted=[]; timeouts=[]
+        job={"id":"1234567890","mode":"translate" if kind=="translate" else "ocr",
+             "pages":(2,[] if kind=="translate" else [0,1]),"dir":d,"chat":1}
+        class Message:
+            async def edit_text(self,text,**kw):updates.append((text,kw))
+            async def edit_reply_markup(self,**kw):pass
+            async def reply_text(self,text,**kw):updates.append((text,kw))
+        msg=Message()
+        class Bot:
+            async def send_message(self,chat,text,**kw):updates.append((text,kw));return msg
+            async def send_document(self,*args,**kw):sent.append(1)
+        class Query:
+            message=msg
+            async def answer(self):pass
+        q=Query()
+        def slow(j,*arg):
+            calls.append("submitted")
+            # A synchronous call cannot be forcibly interrupted.
+            time.sleep(.12)
+            calls.append("returned")
+            yield 1
+            calls.append("second request")
+            yield 2
+        async def fast_wait(tasks,timeout):
+            timeouts.append(timeout)
+            return await asyncio.wait(tasks,timeout=.02)
+        class FakeTelegramError(Exception):pass
+        ns={"asyncio":SimpleNamespace(create_task=asyncio.create_task,to_thread=asyncio.to_thread,wait=fast_wait),
+            "time":time,"re":re,"TelegramError":FakeTelegramError,
+            "persist":lambda j,state:persisted.append(state),"nnext":lambda gen:next(gen,False),
+            "perform_translation":slow,"perform_ocr":slow,
+            "token_report":lambda *a,**kw:"TOKEN_REPORT","keyboard":lambda rows,j=None:rows,
+            "active":job,"allowed":lambda u:True}
+        exec(compile(ast.Module(body=[funcs["process"],funcs["click"]],type_ignores=[]),"stop-click","exec"),ns)
+        async def scenario():
+            task=asyncio.create_task(ns["process"](Bot(),job,kind,suffix="pdf"))
+            await asyncio.sleep(.035)
+            q.data=job["id"]+":stop_processing_stale"
+            await ns["click"](SimpleNamespace(callback_query=q),SimpleNamespace())
+            assert not job["stop_event"].is_set()
+            q.data=job["id"]+":"+job["stop_action"]
+            await ns["click"](SimpleNamespace(callback_query=q),SimpleNamespace())
+            assert job["stage"]=="busy" and job["stop_event"].is_set()
+            await task
+        asyncio.run(scenario())
+        assert calls==["submitted","returned"] and not sent
+        assert job["stage"]=="cancelled" and persisted[-1]=="ملغى"
+        assert all(t==2 for t in timeouts) and len(timeouts)>=2
+        assert any("الوقت المنقضي" in text and kw.get("reply_markup") for text,kw in updates)
+        assert any("جاري الإيقاف الآمن" in text and kw.get("reply_markup") is None for text,kw in updates)
+        assert "تم إيقاف المعالجة" in updates[-1][0] and "TOKEN_REPORT" in updates[-1][0]
+        assert "stop_event" not in job
+print("TRANSLATION_AND_OCR_TWO_SECOND_STOP_CALLBACK_PASS")
+
+# Cancellation during 503 backoff prevents another provider submission.
+attempts=[];job={"stop_event":Event()}
+class Stop503(Exception):code=503
+def provider():
+    attempts.append(1)
+    job["stop_event"].set()
+    raise Stop503()
+try:retry_google(provider,sleep=lambda seconds:job_sleep(job,seconds),max_attempts=4,max_wait=180)
+except ProcessingCancelled:pass
+else:raise AssertionError("stop not observed during backoff")
+assert attempts==[1]
+print("STOP_DURING_BACKOFF_NO_REPLAY_PASS")
+
+# A confirmed background interaction is cancelled once; never submit twice
+# or guess an ID. Test with the actual model_request and checkpoint logic.
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d);(d/"prompts").mkdir();(d/"prompts"/"ocr.txt").write_text("test")
+    job={"id":"bgstop","mode":"ocr","dir":d,"ocr_background_trial":True,"stop_event":Event()}
+    calls=[];usage=[]
+    class BackgroundClient:
+        def __init__(self,**kw):
+            self.interactions=SimpleNamespace(create=self.create,cancel=self.cancel,get=self.get)
+        def create(self,**kw):
+            calls.append("submit")
+            job["stop_event"].set()
+            return SimpleNamespace(id="known-interaction",status="in_progress",output_text="")
+        def cancel(self,**kw):
+            assert kw["id"]=="known-interaction"
+            calls.append("cancel")
+            return SimpleNamespace(status="cancelled",usage={"total_input_tokens":1})
+        def get(self,**kw):raise AssertionError("stop should not poll")
+        def close(self):pass
+    ns={"ROOT":d,"DATA":d,"pdf":pdf,"json":json,"re":re,"base64":base64,"time":time,"hashlib":hashlib,
+        "os":SimpleNamespace(environ={"GEMINI_OCR_MODEL":"gemini-helium","GEMINI_API_KEY":"synthetic"}),
+        "genai":SimpleNamespace(Client=BackgroundClient,types=SimpleNamespace(HttpOptions=lambda **k:k,HttpRetryOptions=lambda **k:k)),
+        "reserve":lambda *a,**kw:None,"limits_file":lambda *a:(),
+        "register_429":lambda *a:None,"record_usage":lambda *a,**kw:usage.append(a)}
+    exec(compile(ast.Module(body=[funcs["model_request"]],type_ignores=[]),"background-stop","exec"),ns)
+    try:ns["model_request"](job,b"synthetic","ocr",1,ocr_pages=[1])
+    except ProcessingCancelled:pass
+    else:raise AssertionError("background stop not propagated")
+    assert calls==["submit","cancel"] and len(usage)==1
+    assert job["remote_stop_status"]=="cancelled"
+    assert json.loads((d/"background-ocr.json").read_text())["id"]=="known-interaction"
+print("BACKGROUND_CONFIRMED_ID_CANCEL_NO_REPLAY_PASS")
