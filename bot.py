@@ -780,7 +780,9 @@ def perform_slide_translation(j):
     # Only the currently rejected pages enter each of three bounded repairs.
     # Successful pages are never replaced by a later repair response.
     known_passed=0
-    for repair_round in range(4):
+    j.pop("slide_stop_reason",None)
+    repair_round=max(len(state.get("repairs",[])),int(state.get("repair_attempts",0)))
+    while True:
         j["failure_phase"]="pdf_render"
         def progress(current,total,passed):
             j["slide_progress"]=(f"فحص السلايدات محليًا | جولة {repair_round+1}\n"
@@ -792,16 +794,24 @@ def perform_slide_translation(j):
         except SlideCopyCheck as error:
             save_failed(error)
             known_passed=count-len(error.slide_failures)
-            if repair_round==3:
+            if any(c.startswith(("slide_text_integrity","slide_native_mapping_local")) for c in error.slide_failures.values()):
+                j["slide_stop_reason"]="local"
                 raise
-            scope=tuple(sorted(p for p,c in error.slide_failures.items()
-                               if 1<=p<=count and not c.startswith("slide_text_integrity")))
+            if repair_round>=3:
+                j["slide_stop_reason"]="budget"
+                raise
+            scope=tuple(sorted(p for p in error.slide_failures if 1<=p<=count))
             if not scope:
                 raise
         j["slide_progress"]=(f"اجتاز {known_passed} من {count} سلايد.\n"
                              f"Google تصحح {len(scope)} سلايد فقط | محاولة {repair_round+1} من ٣.")
         j["failure_phase"]="gemini_translation"
         j["slide_repair_codes"]=j["slide_pending_failures"]
+        # Persist the correction attempt before sending, so restarting/resuming
+        # the same order cannot open a fresh paid correction budget.
+        repair_round+=1
+        state["repair_attempts"]=repair_round
+        save_state()
         try:
             raw=model_request(j,contents,"translate",count,repair_pages=scope)
         finally:
@@ -1114,6 +1124,7 @@ async def process(bot, j, kind, suffix=None, single=None):
     j["stage"] = "busy"
     j.pop("reused_translation_reply",None)
     j.pop("slide_pending_failures",None)
+    j.pop("slide_stop_reason",None)
     slide_job=not is_ocr and bool(j.get("slide_copy")) and not j.get("background_trial")
     if slide_job:
         j["slide_started"]=time.monotonic()
@@ -1186,7 +1197,8 @@ async def process(bot, j, kind, suffix=None, single=None):
         bg_delivery=ocr_bg and diagnostic["phase"]=="telegram_delivery"
         bg_pending=isinstance(error,BackgroundPending) or bg_delivery
         bg_stopped=isinstance(error,BackgroundStopped)
-        support_review = connection is not None or bg_stopped or (ocr_bg and not bg_pending and (j["dir"]/"background-ocr.json").exists())
+        slide_hold=slide_job and bool(j.get("slide_stop_reason"))
+        support_review = connection is not None or bg_stopped or slide_hold or (ocr_bg and not bg_pending and (j["dir"]/"background-ocr.json").exists())
         persist(j, "background_pending" if bg_pending else NEEDS_REVIEW if support_review else "توقّف، تگدر تعيد المحاولة")
         j["stage"] = "background_pending" if bg_pending else "support_review" if support_review else before
         rows = [[("إعادة التحويل","convert")]] if is_ocr and before == "quote" else (
@@ -1228,7 +1240,7 @@ async def process(bot, j, kind, suffix=None, single=None):
             reason=reasons.get(str(error),"RENDER_TIMEOUT" if type(error).__name__=="TimeoutExpired" else "RENDER_UNKNOWN")
             notice=f"وصل HTML من Google، لكن فشل فحص PDF. الطلب #{j['id']} محفوظ للمراجعة. ما أعدنا الإرسال.\nرمز التشخيص: {reason}"
             rows=[[("الدعم","help")]]
-        elif support_review:
+        elif support_review and not slide_hold:
             reason=("انقطع الاتصال قبل وصول نتيجة المعالجة"
                     if connection=="uncertain" else
                     "ما تمكنّا من الاتصال بخدمة المعالجة")
@@ -1271,8 +1283,15 @@ async def process(bot, j, kind, suffix=None, single=None):
                     "جُرّبت التصحيحات الآلية؛ بقيت الصفحات التالية للمراجعة. ما أرسلت ملف ناقص.\nرمز التشخيص: "+details)
             # The test owner can see the specific rejected source phrase in
             # their own private chat. Never include content in public logs.
+            if slide_hold:
+                reason=j["slide_stop_reason"]
+                notice=("المشكلة تحتاج مراجعة محلية، ولم نرسل طلبات إضافية إلى Google." if reason=="local"
+                        else "انتهى حد التصحيحات الآلية لهذا الطلب، ولم نرسل طلبات إضافية.")
+                notice+="\nالأصل ونتائج Google محفوظان؛ ما أرسلت ملف ناقص.\nرمز التشخيص: "+details
+                rows=[[("الدعم لهذا الطلب","help")]]
+            else:
+                rows.append([("الدعم لهذا الطلب","help")])
             notice+=slide_owner_diagnostic(error,j.get("chat"))
-            rows.append([("الدعم لهذا الطلب","help")])
         elif isinstance(error,PilotFailure):
             code=str(error)
             diag_codes={"html_incomplete":"HTML_INCOMPLETE","html_page":"HTML_PAGE","image_missing":"IMAGE_MISSING","content_missing":"CONTENT_MISSING","pdf_overflow":"PDF_OVERFLOW","pdf_integrity":"PDF_INTEGRITY","running_margin":"RUNNING_MARGIN"}
