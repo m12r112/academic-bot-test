@@ -203,7 +203,7 @@ async def document(u, c):
         if j.get("failure_phase")=="telegram_download":
             await u.message.reply_text("تعذّر تنزيل الملف من تليگرام بعد محاولتين. ما أرسلنا شي إلى Google. أعد إرسال الملف هنا نفس الطلب، أو ألغِه.",reply_markup=keyboard([[("إلغاء","cancel")]],j))
             return
-        await u.message.reply_text(reason+" حد التجربة ٢٠ صفحة بعد التحويل.")
+        await u.message.reply_text(reason)
         return
     if j.get("ocr_background_trial") and not j["pages"][1]:
         j["stage"]="upload"
