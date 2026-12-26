@@ -1581,11 +1581,11 @@ async def process(bot, j, kind, suffix=None, single=None):
             notice+=slide_owner_diagnostic(error,j.get("chat"))
         elif isinstance(error,PilotFailure):
             code=str(error)
-            diag_codes={"html_incomplete":"HTML_INCOMPLETE","html_page":"HTML_PAGE","image_missing":"IMAGE_MISSING","content_missing":"CONTENT_MISSING","pdf_overflow":"PDF_OVERFLOW","pdf_integrity":"PDF_INTEGRITY","running_margin":"RUNNING_MARGIN"}
+            diag_codes={"html_incomplete":"HTML_INCOMPLETE","html_page":"HTML_PAGE","image_missing":"IMAGE_MISSING","content_missing":"CONTENT_MISSING","pdf_overflow":"PDF_OVERFLOW","pdf_integrity":"PDF_INTEGRITY","pdf_glyph_missing":"PDF_GLYPH_MISSING","pdf_blank":"PDF_BLANK","running_margin":"RUNNING_MARGIN"}
             safe_code=diag_codes.get(code,"TRANSLATION_CHECK")
             bad_pages=getattr(error,"pages",()) or ()
             page_note=(" | الصفحات: " + "، ".join(str(p) for p in bad_pages)) if bad_pages else ""
-            notice={"html_incomplete":"النموذج ما رجّع علامة اكتمال المستند.","html_page":"ترتيب صفحات الرد ما طابق الملف الأصلي.","image_missing":"رابط صورة من الملف الأصلي ناقص أو موقعها غير صالح.","content_missing":"قسم من الترجمة طلع فارغ أو ما بيه ترجمة عربية كافية.","pdf_overflow":"التنسيق تجاوز حد الصفحات عند الطباعة.","pdf_integrity":"جزء من محتوى HTML ما ظهر عند طباعة الـPDF.","running_margin":"تعارض في الهوامش المتكررة."}.get(code,"محتوى الترجمة ما اجتاز التحقق.")
+            notice={"html_incomplete":"النموذج ما رجّع علامة اكتمال المستند.","html_page":"ترتيب صفحات الرد ما طابق الملف الأصلي.","image_missing":"رابط صورة من الملف الأصلي ناقص أو موقعها غير صالح.","content_missing":"قسم من الترجمة طلع فارغ أو ما بيه ترجمة عربية كافية.","pdf_overflow":"التنسيق تجاوز حد الصفحات عند الطباعة.","pdf_integrity":"جزء من محتوى HTML ما ظهر عند طباعة الـPDF.","pdf_glyph_missing":"فحص الجودة اكتشف رمزاً لم يُرسم بشكل صحيح في صفحات الناتج.","pdf_blank":"فحص الجودة اكتشف صفحات ناتج فارغة.","running_margin":"تعارض في الهوامش المتكررة."}.get(code,"محتوى الترجمة ما اجتاز التحقق.")
             if j.pop("translation_repair_failed",False):
                 notice+=" (حتى بعد محاولة التصحيح الآلية)."
             notice+=f" ما أرسلت PDF ناقص؛ الملف الأصلي محفوظ.\nرمز التشخيص: {safe_code}{page_note}"
@@ -1598,7 +1598,7 @@ async def process(bot, j, kind, suffix=None, single=None):
                 notice+="\nسبب الرفض: "+reasons[:600]
             try:
                 (j["dir"]/"translation-check.json").write_text(
-                    json.dumps({"result":code if code in {"html_incomplete","html_page","image_missing","content_missing","pdf_overflow","pdf_integrity","running_margin"} else "other",
+                    json.dumps({"result":code if code in {"html_incomplete","html_page","image_missing","content_missing","pdf_overflow","pdf_integrity","pdf_glyph_missing","pdf_blank","running_margin"} else "other",
                                 "source_pages":j["pages"][0]}),encoding="utf-8")
             except OSError:
                 pass
