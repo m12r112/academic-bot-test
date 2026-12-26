@@ -2439,3 +2439,33 @@ with pdf.open() as source:
     assert not state.missing()
     assert state.data["1"]["text"][a]=="ترجمة سليمة للفكرة الأولى"
 print("GENERAL_FONT_COVERAGE_LEGACY_SYMBOL_AND_SCOPED_GLYPH_REPAIR_PASS")
+
+# A valid paid figure response must survive a failed local arrow/overlay
+# layout without asking Gemini again. Keep the source pixels untouched.
+from unittest.mock import patch
+from html_translation import FigureLabelError, _localized_crop
+import numpy as np
+with pdf.open() as d:
+    pg=d.new_page(width=664,height=229)
+    pg.draw_rect(pdf.Rect(1,1,663,228),color=(0,0,0),width=2)
+    pg.insert_text((24,35),"Electrophilic Addition",fontsize=18)
+    pg.insert_text((24,90),"Step 1: Pi electrons attack the electrophile.",fontsize=16)
+    pg.draw_line((44,107),(342,107),color=(0,0,0),width=1)
+    pg.insert_text((24,155),"Step 2: Nucleophile attacks the carbocation.",fontsize=16)
+    pix=pg.get_pixmap(alpha=False)
+    rows=[{"box":[35,70,400,165],"text":"الإضافة الإلكتروفيلية"},
+          {"box":[35,315,970,415],"text":"الخطوة الأولى: تهاجم إلكترونات الرابطة π الكاشف الإلكتروفيلي."},
+          {"box":[35,615,970,700],"text":"الخطوة الثانية: يهاجم النيوكليوفيل الكربوكاتيون."}]
+    with patch("html_translation._localized_crop_impl",side_effect=ValueError("figure source visual content changed")):
+        out=pdf.Pixmap(_localized_crop(pix,json.dumps(rows,ensure_ascii=False)))
+        assert out.height>pix.height and out.width==pix.width
+        assert out.samples[:len(pix.samples)]==pix.samples
+        # No malformed glyph is hidden by the layout fallback.
+        try:
+            _localized_crop(pix,json.dumps([{"box":[35,70,400,165],"text":"ترجمة \uf021"}]))
+            raise AssertionError("unsupported glyph accepted")
+        except FigureLabelError as exc:
+            assert exc.code=="label_unsupported_glyph_U+F021",exc.code
+    # Normal safe-placement route must still render.
+    assert _localized_crop(pix,json.dumps(rows,ensure_ascii=False))
+print("FIGURE_LOCAL_LAYOUT_RESCUE_AND_PRECISE_GLYPH_REASON_PASS")
