@@ -260,8 +260,8 @@ with tempfile.TemporaryDirectory() as d:
         page.insert_text((60,246),". Do not omit content.",fontsize=12)
         _,bands,blocks=_document_layout(page)
         texts=[t for _,_,t in blocks]
-        assert texts==["Title","First. Second. Third. Fourth. Fifth. Sixth.",
-                        "Seventh. Eighth.","1. First numbered item continued on a new physical line.",
+        assert texts==["Title","First. Second. Third. Fourth.",
+                        "Fifth. Sixth. Seventh. Eighth.","1. First numbered item continued on a new physical line.",
                         "2. Second numbered item","-Apply reagent.","- Rinse with water.",". Do not omit content."],texts
         assert all(len(_sentence_ends(t))<=6 for t in texts)
         assert len(_sentence_ends("Use 1.5 mL. Dr. Smith measured it."))==2
@@ -2143,3 +2143,22 @@ with tempfile.TemporaryDirectory() as d:
         assert any("1-propene" in p.get_text() and "H2C" in p.get_text() and "CH3" in p.get_text()
                    for p in output), "missing source diagram content"
 print("NATIVE_VECTOR_FRAME_AND_WRAPPED_PARAGRAPH_PASS")
+
+# Balanced groups obey the six-sentence cap and never cut a sentence merely
+# to satisfy the approximate 90-word reading guideline.
+from pdf_preservation import _balanced_sentence_targets
+r=pdf.Rect(0,0,1,1)
+def planned(text):
+    return _balanced_sentence_targets([(r,text)])
+assert planned("One. Two. Three. Four. Five. Six. Seven.")==[4,3]
+assert planned("One. Two. Three. Four. Five. Six.")==[6]
+assert planned("One. Two. Three. Four. Five. Six. Seven. Eight.")==[4,4]
+assert planned("One. Two. Three. Four. Five. Six. Seven")==[4,3]
+assert planned(" ".join(["word"]*180)+".")==[1]
+assert planned((" ".join(["word"]*70)+". ")*3)==[2,1]
+with pdf.open() as source:
+    page=source.new_page(width=595,height=842)
+    page.insert_text((55,100),"One. Two. Three. Four. Five. Six. Seven.",fontsize=12)
+    _,_,blocks=_document_layout(page)
+    assert [t for _,_,t in blocks]==["One. Two. Three. Four.","Five. Six. Seven."],blocks
+print("BALANCED_SENTENCE_GROUPS_SOFT_WORD_TARGET_PASS")
