@@ -2170,3 +2170,7 @@ run_main_export_checks()
 # Offline compound-vector regression.
 from test_compound_vectors import run_checks as run_compound_checks
 run_compound_checks()
+
+# Offline figure label fallback regression.
+from test_figure_label_fallback import run_checks as run_label_checks
+run_label_checks()
