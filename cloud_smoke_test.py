@@ -2178,3 +2178,7 @@ run_label_checks()
 # Offline complete-reply resume regression.
 from test_cached_figure_resume import run_checks as run_resume_checks
 run_resume_checks()
+
+# Offline bilingual typography regression.
+from test_pdf_typography import run_checks as run_typography_checks
+run_typography_checks()
