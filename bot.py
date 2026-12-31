@@ -1088,6 +1088,26 @@ def perform_translation(j, suffix):
             saved=json.loads(checkpoint.read_text(encoding="utf-8"))
             if saved.get("fingerprint")==fingerprint:
                 partial={int(i):part for i,part in saved["pages"].items() if 1<=int(i)<=count}
+        # A previous render may have rejected an otherwise complete reply
+        # solely because figure labels could not be positioned. Recheck the
+        # full saved reply locally before paying for a scoped correction.
+        if partial and main_cache.exists() and not j.get("background_trial"):
+            cached=json.loads(main_cache.read_text(encoding="utf-8"))
+            if (cached.get("fingerprint")==fingerprint and cached.get("pages") is None
+                    and isinstance(cached.get("response"),str)):
+                try:
+                    render(cached["response"])
+                except PilotFailure as error:
+                    if str(error) not in {"content_missing","html_incomplete","html_page",
+                                          "image_missing","running_margin"}:
+                        raise
+                    temporary.unlink(missing_ok=True)
+                else:
+                    j["reused_translation_reply"]=True
+                    temporary.replace(destination)
+                    checkpoint.unlink(missing_ok=True)
+                    yield count
+                    return
         j["failure_phase"]="gemini_translation"
         if not partial:
             try:
