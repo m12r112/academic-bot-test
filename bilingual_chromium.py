@@ -1,5 +1,6 @@
 """Local bilingual HTML/CSS layout printed by Chromium. No model calls."""
 import base64
+from collections import Counter
 import json
 import os
 from html import escape, unescape
@@ -7,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+from unicodedata import normalize
 
 import bleach
 from bleach.css_sanitizer import CSSSanitizer
@@ -52,8 +54,36 @@ def _arabic_markup(fragment):
     fragment=_IMG.sub("",fragment)
     return bleach.clean(fragment,tags=["p","span","b","strong","i","em","sub","sup","br"],
                         attributes={"span":["style"],"p":["style"],"strong":["style"],"b":["style"]},
-                        css_sanitizer=CSSSanitizer(allowed_css_properties=["color","font-weight","font-style","text-decoration"]),
+                        css_sanitizer=CSSSanitizer(allowed_css_properties=[
+                            "color","font-size","font-weight","font-style","text-decoration"]),
                         strip=True)
+
+
+def _ordered_labels(rows):
+    """Keep all valid translations; use figure coordinates only for ordering."""
+    if not isinstance(rows,list) or len(rows)>40:
+        raise ValueError("invalid figure labels")
+    ordered=[]
+    positions={}
+    for index,row in enumerate(rows):
+        if (not isinstance(row,dict) or not isinstance(row.get("text"),str)
+                or not 0<len(row["text"].strip())<=220
+                or not re.search(r"[\u0621-\u064a]",row["text"])):
+            raise ValueError("invalid figure label text")
+        box=row.get("box")
+        valid=(isinstance(box,list) and len(box)==4 and all(type(v) is int and 0<=v<=1000 for v in box)
+               and box[0]<box[2] and box[1]<box[3] and (box[2]-box[0])*(box[3]-box[1])<=350000)
+        text=row["text"].strip()
+        if valid:
+            position=tuple(box)
+            if position in positions:
+                if positions[position]!=text:
+                    raise ValueError("conflicting figure labels")
+                continue
+            positions[position]=text
+        ordered.append((valid,box[1] if valid else 0,box[0] if valid else 0,index,text))
+    # Unknown locations stay in their original response order after located labels.
+    return [v[4] for v in sorted(ordered,key=lambda v:(not v[0],v[1],v[2],v[3]))]
 
 
 def _figure_labels(part, page_number):
@@ -63,39 +93,94 @@ def _figure_labels(part, page_number):
         ref=re.fullmatch(FIGURE,attrs.get("src",""),re.I)
         if not ref or int(ref[1])!=page_number:
             continue
+        number=int(ref[2])
+        if "data-academic-ar-labels" not in attrs:
+            raise TranslationCheck("image_missing",(page_number,))
+        if number in labels:
+            raise TranslationCheck("image_missing",(page_number,))
         try:
-            rows=json.loads(attrs.get("data-academic-ar-labels","[]"))
-        except ValueError:
-            continue
-        if isinstance(rows,list):
-            labels[int(ref[2])]=[x["text"] for x in rows if isinstance(x,dict) and isinstance(x.get("text"),str)]
+            labels[number]=_ordered_labels(json.loads(attrs.get("data-academic-ar-labels","[]")))
+        except (ValueError,TypeError):
+            raise TranslationCheck("image_missing",(page_number,)) from None
     return labels
 
 
 def _caption(labels):
-    return "".join('<p class="figure-label">'+escape(t)+'</p>' for t in labels)
+    labels=list(labels)
+    if not labels:
+        return ""
+    return ('<div class="figure-caption" dir="rtl"><p>تسميات الشكل</p><ul>'+
+            "".join("<li>"+escape(t)+"</li>" for t in labels)+"</ul></div>")
 
 
-def _source_text(page, rect, text):
-    # Keep original scientific typography as a source clip when spans use
-    # superscripts, subscripts, mixed sizes, or symbol fonts.
-    spans=[s for b in page.get_text("dict",flags=pdf.TEXTFLAGS_TEXT)["blocks"]
-           for line in b.get("lines",()) for s in line["spans"]
-           if s["text"].strip() and (pdf.Rect(s["bbox"])&rect).get_area()>.6*pdf.Rect(s["bbox"]).get_area()]
-    sizes=[s["size"] for s in spans]
-    # Simple scientific notation must remain real PDF text. Only use a
-    # source clip for typography that cannot be represented safely as text.
-    if (not spans or any(s["flags"] & 1 or "symbol" in s["font"].lower() for s in spans)
-            or (sizes and max(sizes)-min(sizes)>2.5)):
+def _span_rows(page):
+    flags=pdf.TEXTFLAGS_RAWDICT & ~pdf.TEXT_PRESERVE_IMAGES
+    return [line["spans"] for block in page.get_text("rawdict",flags=flags)["blocks"]
+            for line in block.get("lines",())]
+
+
+def _span_css(span):
+    flags=span["flags"]
+    font=span.get("font","").lower()
+    family=("monospace" if flags&8 else "Georgia,serif" if flags&4 else "Arial,sans-serif")
+    size=max(5,min(72,float(span["size"])))
+    return (f"font-family:{family};font-size:{size:.2f}pt;color:#{span['color']&0xffffff:06x};"
+            f"font-weight:{'bold' if flags&16 else 'normal'};"
+            f"font-style:{'italic' if flags&2 else 'normal'}")
+
+
+def _source_text(page, rect, text, rows=None):
+    """Render original spans individually, retaining emphasis, colors and markers."""
+    rows=_span_rows(page) if rows is None else rows
+    lines=[]
+    chosen=[]
+    for spans in rows:
+        fragments=[]
+        for span in spans:
+            chars=[c for c in span["chars"] if rect.contains(pdf.Point(
+                (c["bbox"][0]+c["bbox"][2])/2,(c["bbox"][1]+c["bbox"][3])/2))]
+            value="".join(c["c"] for c in chars)
+            if value:
+                fragments.append((span,value))
+        if fragments:
+            lines.append(fragments)
+            chosen.extend(span for span,value in fragments if value.strip())
+    if not chosen:
         return _clip_image(page.parent,page.number,rect)
-    main=max(spans,key=lambda s:len(s["text"]))
-    size=max(9,min(20,main["size"]))
-    weight="bold" if main["flags"] & 16 else "normal"
-    style="italic" if main["flags"] & 2 else "normal"
-    color=f'#{main["color"]:06x}'
-    kind=" scientific" if _verbatim_source(text) else ""
-    return (f'<div class="english{kind}" dir="ltr" style="font-size:{size:.1f}pt;'
-            f'font-weight:{weight};font-style:{style};color:{color}">'+escape(text).replace("\n","<br>")+"</div>")
+    extracted=" ".join("".join(value for _,value in line) for line in lines)
+    compact=lambda value:re.sub(r"\s+","",value)
+    # A clipping rectangle can include an adjacent column or partial glyphs.
+    # Preserve the original clip when text cannot be matched unambiguously.
+    if compact(extracted)!=compact(text):
+        if _verbatim_source(text) or any("symbol" in s.get("font","").lower() for s in chosen):
+            return _clip_image(page.parent,page.number,rect)
+        main=max(chosen,key=lambda s:len(s["chars"]))
+        return ('<div class="english" dir="ltr" style="'+_span_css(main)+'">'+
+                escape(text).replace("\n","<br>")+"</div>")
+    rendered=[]
+    for fragments in lines:
+        base=max((span for span,value in fragments if value.strip()),
+                 key=lambda span:span["size"],default=None)
+        baseline=base.get("origin",(0,0))[1] if base else 0
+        pieces=[]
+        for span,value in fragments:
+            symbol_font="symbol" in span.get("font","").lower()
+            if symbol_font or any(0xe000<=ord(c)<=0xf8ff for c in value):
+                # Common PDF Symbol-font bullet. Do not guess other glyphs.
+                if all(c.isspace() or c in "\uf0b7\u00b7\u2022" for c in value):
+                    value=value.replace("\uf0b7","•").replace("\u00b7","•")
+                else:
+                    return _clip_image(page.parent,page.number,rect)
+            origin=span.get("origin",(0,baseline))[1]
+            small=base and span["size"]<base["size"]*.88
+            tag=("sup" if span["flags"]&1 or (small and origin<baseline-base["size"]*.13)
+                 else "sub" if small and origin>baseline+base["size"]*.13 else None)
+            part=escape(value)
+            if tag:
+                part="<"+tag+">"+part+"</"+tag+">"
+            pieces.append('<span style="'+_span_css(span)+'">'+part+"</span>")
+        rendered.append("".join(pieces))
+    return '<div class="english" dir="ltr">'+" ".join(rendered)+"</div>"
 
 
 def _blank(page):
@@ -105,10 +190,37 @@ def _blank(page):
     return bool(pix.samples) and min(pix.samples)>=250
 
 
+
+def _join_list_markers(items):
+    """Keep a separately stored PDF list marker with its following item."""
+    result=[]
+    i=0
+    while i<len(items):
+        item=items[i]
+        marker=item.get("source_text","").strip()
+        if (re.fullmatch(r"(?:[•●▪◦‣\-–—]|\d{1,3}[.)])",marker) and i+1<len(items)):
+            following=items[i+1]
+            a,b=item["rect"],following["rect"]
+            same_line=abs((a.y0+a.y1-b.y0-b.y1)/2)<=max(a.height,b.height)*.55
+            next_line=0<=b.y0-a.y1<=max(12,a.height*.8)
+            if (following.get("source_text") and _text(following["arabic"]).strip()
+                    and b.x0>=a.x0 and (same_line or next_line)):
+                result.append({"rect":a|b,"english":'<div class="list-line">'+
+                               item["english"]+following["english"]+"</div>",
+                               "arabic":following["arabic"],
+                               "source_text":marker+" "+following["source_text"]})
+                i+=2
+                continue
+        result.append(item)
+        i+=1
+    return result
+
+
 def _page_html(source, i, part, figures):
     page=source[i]
     _,bands,blocks=_document_layout(page)
     labels=_figure_labels(part,i+1)
+    source_rows=_span_rows(page)
     pairs=list(_PAIR_RE.finditer(_canonical_articles(part)))
     if [(int(m[1]),int(m[2])) for m in pairs]!=[(a,b) for a,b,_ in blocks]:
         raise TranslationCheck("content_missing",(i+1,))
@@ -131,13 +243,13 @@ def _page_html(source, i, part, figures):
                     touching[0]["labels"].append(_text(arabic))
                 continue
             complex_page=True
-        items.append({"rect":rect,"english":_source_text(page,rect,text),"arabic":arabic})
+        items.append({"rect":rect,"english":_source_text(page,rect,text,source_rows),"arabic":arabic,"source_text":text})
     for art in artwork:
         items.append({"rect":art["rect"],"english":_clip_image(source,i,art["rect"]),
                       "arabic":_caption(art["labels"])})
     # Overlapping columns or complex source geometry are safer as a whole
     # original page followed by its translations, in the original pair order.
-    ordered=sorted(items,key=lambda v:(v["rect"].y0,v["rect"].x0))
+    ordered=_join_list_markers(sorted(items,key=lambda v:(v["rect"].y0,v["rect"].x0)))
     if any(a["rect"].y1>b["rect"].y0+3 and
            (a["rect"]&b["rect"]).get_area()<.2*min(a["rect"].get_area(),b["rect"].get_area())
            for a,b in zip(ordered,ordered[1:])):
@@ -185,20 +297,37 @@ def build_html(raw, source):
     css=font_css+"""
 @page {size:A4; margin:18mm 25mm}
 * {box-sizing:border-box; print-color-adjust:exact; -webkit-print-color-adjust:exact}
-body {margin:0;color:#182a39;font-family:Arial, sans-serif}
+body {margin:0;color:#000;font-family:Arial, sans-serif}
 .source-page + .source-page {break-before:page}
-.pair {margin:0 0 11pt;break-inside:avoid}
-.english {line-height:1.32;white-space:normal}
-.english.scientific {white-space:pre-wrap}
-.arabic {font-family:BookArabic,Arial,sans-serif;font-size:13pt;line-height:1.65;
-  direction:rtl;text-align:right;background:#f3f7fb;border-right:2.5pt solid #3975a5;
-  padding:5pt 9pt;margin:5pt 0 0;overflow-wrap:break-word}
-.arabic p,.figure-label {margin:0 0 3pt}
+.pair {margin:0 0 9pt;break-inside:avoid}
+.english {line-height:1.32;white-space:pre-wrap;overflow-wrap:break-word}
+.list-line {display:flex;align-items:baseline;gap:4pt}
+.list-line .english:last-child {min-width:0}
+.arabic,.figure-caption {font-family:BookArabic,Arial,sans-serif;line-height:1.55;
+  direction:rtl;text-align:right;background:none;border:0;padding:0;margin:2pt 0 0;
+  overflow-wrap:break-word}
+.arabic p,.figure-caption p {margin:0;padding:0}
+.figure-caption {font-size:11pt}
+.figure-caption ul {margin:2pt 0 0;padding-inline-start:16pt}
+.figure-caption li {margin:0;padding:0}
 .source-art {display:block;max-width:100%;max-height:230mm;height:auto;object-fit:contain;margin:3pt auto}
 """
     csp="default-src 'none'; img-src data:; font-src data:; style-src 'unsafe-inline'"
     return ('<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="'+
             csp+'"><style>'+css+'</style></head><body>'+''.join(sections)+'</body></html>')
+
+
+def _arabic_counts(text):
+    # Chrome may emit Arabic presentation forms or reverse visual order.
+    return Counter(c for c in normalize("NFKC",text) if "\u0621"<=c<="\u064a")
+
+
+def _check_printed_arabic(document, printed):
+    expected=_arabic_counts(document)
+    actual=_arabic_counts(" ".join(page.get_text() for page in printed))
+    missing=sum((expected-actual).values())
+    if expected and missing>=max(5,round(sum(expected.values())*.10)):
+        raise ValueError("bilingual PDF Arabic text incomplete")
 
 
 def render_bilingual_translation(raw, source_path, destination, count, *, original_path=None, strict_pairs=True):
@@ -227,7 +356,5 @@ def render_bilingual_translation(raw, source_path, destination, count, *, origin
         with pdf.open(output) as check:
             if not len(check):
                 raise ValueError("bilingual PDF is empty")
-            if re.search(r"[\u0621-\u064a]",raw) and not any(
-                    re.search(r"[\u0621-\u064a]",p.get_text()) for p in check):
-                raise ValueError("bilingual PDF Arabic text missing")
+            _check_printed_arabic(document,check)
         Path(destination).write_bytes(output.read_bytes())
