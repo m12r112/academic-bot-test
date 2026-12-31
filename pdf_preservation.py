@@ -1220,7 +1220,19 @@ def _figure_additions(part,base,figures,*,keep_unlabeled=False):
         if p!=base.number+1 or not 1<=n<=len(figures) or n in entries:
             raise PilotFailure("image_missing")
         raw=attrs.get("data-academic-ar-labels","")
-        names=_label_list(raw)
+        try:
+            rows=json.loads(raw)
+            if not isinstance(rows,list) or len(rows)>40:
+                raise ValueError("invalid labels")
+            names=[]
+            for row in rows:
+                valid=_label_list(json.dumps([row],ensure_ascii=False))
+                if not valid:
+                    raise ValueError("invalid label text")
+                names.append(valid[0])
+            names=tuple(names)
+        except (ValueError,TypeError):
+            raise TranslationCheck("content_missing",(base.number+1,)) from None
         if not names and not (mixed_rebuilt(base.parent) and raw.strip()=="[]"):
             raise PilotFailure("image_missing")
         if not names and not keep_unlabeled:
@@ -1231,7 +1243,9 @@ def _figure_additions(part,base,figures,*,keep_unlabeled=False):
         try:
             png=_localized_crop(pix,raw) if names else pix.tobytes("png")
         except (ValueError,TypeError,RuntimeError,KeyError,IndexError):
-            raise TranslationCheck("image_missing",(base.number+1,)) from None
+            # The labels are valid but cannot be anchored safely. Keep the
+            # source figure and print the existing translations below it.
+            png=None
         expanded=bool(png and pdf.Pixmap(png).width>pix.width+3)
         if png and mixed_rebuilt(base.parent) and len(png)>500000:
             jpeg=pdf.Pixmap(png).tobytes("jpeg",jpg_quality=94)
@@ -1282,13 +1296,38 @@ def _replace_annotated_figure(page,rect,png,expanded,room=None):
     page.insert_image(rect,stream=png,keep_proportion=True)
 
 
+
+def _figure_caption(out,index,rect,names,archive):
+    """Place existing Arabic labels in blank space or on a continuation page."""
+    note='<p dir="rtl">'+escape(" / ".join(names))+"</p>"
+    page=out[index]
+    left,right=24,page.rect.width-24
+    more,filled=_pair_story(note,archive).place(pdf.Rect(0,0,right-left,600))
+    if more:
+        raise PilotFailure("pdf_overflow")
+    height=max(22,filled[3]+8)
+    top=rect.y1+4
+    box=pdf.Rect(left,top,right,top+height)
+    blank=False
+    if box.y1<=page.rect.height-24:
+        sample=page.get_pixmap(matrix=pdf.Matrix(.5,.5),clip=box,alpha=False)
+        blank=bool(sample.samples) and min(sample.samples)>=245
+    if not blank:
+        width,height_page=page.rect.width,page.rect.height
+        page=out.new_page(width=width,height=max(height_page,height+60))
+        box=pdf.Rect(24,24,width-24,24+height)
+    spare,_=page.insert_htmlbox(box,_pair_story(note,archive),scale_low=1)
+    if spare<0:
+        raise PilotFailure("pdf_integrity")
+
 def _render_figure_only(out,original,base,source_page,part,archive,figures):
     """Retain running headers and replace each labeled figure exactly once."""
     entries=_figure_only_entries(part,source_page.number+1,figures)
     labeled="".join(tag for tag,has_labels in entries.values() if has_labels)
     _,additions=_figure_additions(labeled,source_page,figures)
     out.insert_pdf(original,from_page=base.number,to_page=base.number)
-    for rect,png,_,expanded in additions:
+    output_index=len(out)-1
+    for rect,png,names,expanded in additions:
         if base.rect!=source_page.rect:
             fx=base.rect.width/source_page.rect.width
             fy=base.rect.height/source_page.rect.height
@@ -1308,7 +1347,10 @@ def _render_figure_only(out,original,base,source_page,part,archive,figures):
                 return bool(pixels.samples) and min(pixels.samples)>=238
             if candidate.contains(rect) and all(blank(m) for m in margins):
                 room=candidate
-        _replace_annotated_figure(out[-1],rect,png,expanded,room)
+        if png:
+            _replace_annotated_figure(out[output_index],rect,png,expanded,room)
+        elif names:
+            _figure_caption(out,output_index,rect,names,archive)
     return bool(additions)
 
 
@@ -1896,8 +1938,11 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures,flow=None)
         r,png,names,expanded=item
         if png:
             place(r,None,png)
+        elif names:
+            note='<p dir="rtl">'+escape(" / ".join(names))+"</p>"
+            place(r,note)
         else:
-            raise TranslationCheck("image_missing",(base.number+1,))
+            place(r,None)
     start=1
     for m in matches:
         a,b=int(m[1]),int(m[2])
