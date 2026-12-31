@@ -83,7 +83,9 @@ def _source_text(page, rect, text):
            for line in b.get("lines",()) for s in line["spans"]
            if s["text"].strip() and (pdf.Rect(s["bbox"])&rect).get_area()>.6*pdf.Rect(s["bbox"]).get_area()]
     sizes=[s["size"] for s in spans]
-    if (not spans or _verbatim_source(text) or any(s["flags"] & 1 or "symbol" in s["font"].lower() for s in spans)
+    # Simple scientific notation must remain real PDF text. Only use a
+    # source clip for typography that cannot be represented safely as text.
+    if (not spans or any(s["flags"] & 1 or "symbol" in s["font"].lower() for s in spans)
             or (sizes and max(sizes)-min(sizes)>2.5)):
         return _clip_image(page.parent,page.number,rect)
     main=max(spans,key=lambda s:len(s["text"]))
@@ -91,7 +93,8 @@ def _source_text(page, rect, text):
     weight="bold" if main["flags"] & 16 else "normal"
     style="italic" if main["flags"] & 2 else "normal"
     color=f'#{main["color"]:06x}'
-    return (f'<div class="english" dir="ltr" style="font-size:{size:.1f}pt;'
+    kind=" scientific" if _verbatim_source(text) else ""
+    return (f'<div class="english{kind}" dir="ltr" style="font-size:{size:.1f}pt;'
             f'font-weight:{weight};font-style:{style};color:{color}">'+escape(text).replace("\n","<br>")+"</div>")
 
 
@@ -186,6 +189,7 @@ body {margin:0;color:#182a39;font-family:Arial, sans-serif}
 .source-page + .source-page {break-before:page}
 .pair {margin:0 0 11pt;break-inside:avoid}
 .english {line-height:1.32;white-space:normal}
+.english.scientific {white-space:pre-wrap}
 .arabic {font-family:BookArabic,Arial,sans-serif;font-size:13pt;line-height:1.65;
   direction:rtl;text-align:right;background:#f3f7fb;border-right:2.5pt solid #3975a5;
   padding:5pt 9pt;margin:5pt 0 0;overflow-wrap:break-word}
