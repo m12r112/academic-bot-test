@@ -25,6 +25,7 @@ from gemini_quota import QuotaWait, limits_file, reserve, register_429
 from office_intake import SUFFIXES, SIZE_CAP, UnsupportedOffice, export_pdf
 from gemini_service import call_with_service_retry, error_code, GeminiUnavailable, transport_failure
 from gemini_background_translation import BackgroundPending, BackgroundStopped
+from telegram_delivery import prepare as prepare_delivery, pending as pending_delivery, send_saved
 
 if os.getenv("GITHUB_ACTIONS") != "true":
     load_dotenv(ROOT / ".env", encoding="utf-8-sig")
@@ -1454,11 +1455,13 @@ async def process(bot, j, kind, suffix=None, single=None):
         rows = review_rows if needs_review else []
         check_cancelled(j)
         # Delivery has begun. The stop button is disabled atomically before awaiting Telegram.
+        prepare_delivery(j["dir"],"converted.pdf" if is_ocr else "translation.pdf",needs_review)
         j["delivering"]=True
         j["failure_phase"]="telegram_delivery"
         if slide_job:j["slide_progress"]="اكتمل فحص السلايدات، جاري إرسال PDF."
         await update_progress()
-        delivery=asyncio.create_task(bot.send_document(j["chat"], file, filename="translation.pdf" if not is_ocr else "converted.pdf", caption=token_report(j), reply_markup=keyboard(rows+[[("الدعم لهذا الطلب","help")]],j)))
+        delivery=asyncio.create_task(send_saved(bot,j["chat"],j["dir"],token_report(j),
+            keyboard(rows+[[("الدعم لهذا الطلب","help")]],j)))
         while not (await asyncio.wait({delivery},timeout=2))[0]:
             await update_progress()
         delivery.result()
@@ -1470,6 +1473,9 @@ async def process(bot, j, kind, suffix=None, single=None):
         except TelegramError:
             pass
     except Exception as error:
+        if j.get("failure_phase")=="telegram_delivery" and j.get("delivering"):
+            await delivery_failed(bot,j,error)
+            return
         if stop_requested(j) or isinstance(error,ProcessingCancelled):
             if gen is not None:
                 gen.close()
@@ -1662,6 +1668,62 @@ async def process(bot, j, kind, suffix=None, single=None):
             j.pop("stop_event",None)
             j.pop("delivering",None)
 
+async def delivery_failed(bot,j,error):
+    j["failure_phase"]="telegram_delivery"
+    save_job_failure(j,error)
+    persist(j,"delivery_pending")
+    j["stage"]="delivery_pending"
+    try:
+        await bot.send_message(j["chat"],
+            "الملف محفوظ، بس تأكيد التسليم ما وصل. إذا ما استلمته اضغط إعادة إرسال الملف. "
+            "قد يظهر مكرر إذا كان وصل بالفعل. ما راح نعيد الترجمة.",
+            reply_markup=keyboard([[("لم يصل، أعد إرسال الملف","delivery")],[("الدعم لهذا الطلب","help")]],j))
+    except TelegramError:
+        pass
+
+
+def resume_delivery(job_id,chat_id):
+    if not re.fullmatch(r"[0-9a-f]{10}",job_id):
+        return None
+    with db() as con:
+        row=con.execute("SELECT kind,state FROM jobs WHERE id=? AND chat_id=?",(job_id,chat_id)).fetchone()
+    if not row or row[0] not in ("translate","ocr") or row[1] not in (
+            "delivery_pending","background_pending","توقّف، تگدر تعيد المحاولة","قيد المعالجة"):
+        return None
+    directory=DATA/job_id
+    record=pending_delivery(directory,legacy=True,mode=row[0])
+    source=directory/"original.pdf"
+    if not record or not source.is_file():
+        return None
+    slide_copy=row[0]=="translate" and ((directory/"incoming.pptx").is_file() or is_slide_copy_pdf(source))
+    return {"id":job_id,"mode":row[0],"dir":directory,"file":source,"chat":chat_id,
+            "pages":scan_pages(source),"slide_copy":slide_copy,"slides":slide_copy,
+            "stage":"delivery_pending","failure_phase":"telegram_delivery"}
+
+
+async def retry_delivery(bot,j):
+    record=pending_delivery(j["dir"])
+    if not record:
+        j["stage"]="done"
+        return
+    j["stage"]="busy"
+    j["delivering"]=True
+    j["failure_phase"]="telegram_delivery"
+    persist(j,"delivery_pending")
+    review=bool(record["review"])
+    rows=([[("وافق وكمّل PDF","pdf")],[("إعادة صفحة","redo"),("إلغاء","cancel")]] if review else [])
+    try:
+        await send_saved(bot,j["chat"],j["dir"],token_report(j),
+                         keyboard(rows+[[("الدعم لهذا الطلب","help")]],j))
+    except Exception as error:
+        await delivery_failed(bot,j,error)
+    else:
+        persist(j,"بانتظار مراجعتك" if review else "مكتمل")
+        j["stage"]="review" if review else "done"
+    finally:
+        j.pop("delivering",None)
+
+
 def resume_ocr(job_id, chat_id, action='convert'):
     # Owner-only callers may resume the newest failed job after a restart.
     con=db()
@@ -1825,6 +1887,22 @@ async def click(u, c):
         link = Menu([[Button("افتح واتساب",url=f"https://wa.me/{phone.lstrip('+')}")]]) if re.fullmatch(r"\+?[0-9]{8,15}",phone) else None
         await q.message.reply_text("تواصل ويّا دعم أكاديمك." if link else "رقم الدعم ما تحدد بعد للنسخة التجريبية.",reply_markup=link)
         return
+    delivery_match=re.fullmatch(r"([0-9a-f]{10}):(delivery|convert|pdf|docx)",a)
+    if delivery_match and not (j and j.get("stage")=="busy"):
+        try:
+            saved=await asyncio.to_thread(resume_delivery,delivery_match[1],chat_id)
+        except (OSError,ValueError,sqlite3.Error):
+            saved=None
+        if saved:
+            if active.get(chat_id) and active[chat_id].get("stage")=="busy":
+                return
+            active[chat_id]=saved
+            saved["stage"]="busy"
+            c.application.create_task(retry_delivery(c.bot,saved),update=u)
+            return
+        if delivery_match[2]=="delivery":
+            await q.message.reply_text("ماكو ملف بانتظار إعادة الإرسال لهذا الطلب.")
+            return
     if j is None and re.fullmatch(r"[0-9a-f]{10}:(?:convert|pdf|docx)",a):
         try:
             saved_id,saved_action=a.split(":",1)
