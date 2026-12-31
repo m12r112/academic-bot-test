@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 
 import pymupdf as pdf
-from bilingual_chromium import build_html, render_bilingual_translation
+from bilingual_chromium import build_html, render_bilingual_translation, _source_text
 from bilingual_vector_regions import diagram_regions
 from pdf_preservation import _document_layout, _verbatim_source, document_reply_html
 
@@ -15,6 +15,8 @@ def run_checks():
         with pdf.open() as source:
             page=source.new_page(width=595,height=842)
             page.insert_text((72,100),"Water boils at a fixed temperature.",fontsize=12)
+            page.insert_text((72,140),"PV = nRT",fontsize=12)
+            assert "PV = nRT" in _source_text(page,pdf.Rect(70,125,180,145),"PV = nRT")
             page.draw_line((190,230),(210,210))
             page.draw_line((210,210),(230,230))
             page.draw_line((230,230),(210,250))
@@ -38,6 +40,7 @@ def run_checks():
         with pdf.open(root/"out.pdf") as output:
             text=" ".join(page.get_text() for page in output)
             assert "Water" in text
+            assert "PV = nRT" in text
             assert any("\u0621"<=c<="\u064a" for c in text)
         print("BILINGUAL_CHROMIUM_PASS")
 
