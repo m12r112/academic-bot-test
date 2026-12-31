@@ -2162,3 +2162,23 @@ with pdf.open() as source:
     _,_,blocks=_document_layout(page)
     assert [t for _,_,t in blocks]==["One. Two. Three. Four.","Five. Six. Seven."],blocks
 print("BALANCED_SENTENCE_GROUPS_SOFT_WORD_TARGET_PASS")
+
+
+# Invalid figure-label coordinates must retain both the graphic and its Arabic
+# labels locally, without claiming a precise position or requesting a new model call.
+from html_translation import _localized_crop
+import json as _figure_json
+with pdf.open() as figure_doc:
+    figure_page=figure_doc.new_page(width=400,height=260)
+    figure_page.draw_rect(pdf.Rect(25,25,180,130),color=(0,0,1),fill=(0.9,0.9,1))
+    figure_pixels=figure_page.get_pixmap(alpha=False)
+    labels=_figure_json.dumps([{"text":"درجة الحرارة","box":[500,500,500,510]}],ensure_ascii=False)
+    captioned=pdf.Pixmap(_localized_crop(figure_pixels,labels))
+    assert captioned.width>=figure_pixels.width and captioned.height>figure_pixels.height
+    try:
+        _localized_crop(figure_pixels,'[{"text":"invalid","box":[0,0,0,0]}]')
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Invalid Arabic label was accepted")
+print("FIGURE_LABEL_CAPTION_FALLBACK_PASS")
