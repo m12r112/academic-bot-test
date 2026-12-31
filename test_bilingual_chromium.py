@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 
 import pymupdf as pdf
-from bilingual_chromium import build_html, render_bilingual_translation, _source_text
+from bilingual_chromium import build_html, render_bilingual_translation, _source_text, _ordered_labels, _arabic_counts
 from bilingual_vector_regions import diagram_regions
 from pdf_preservation import _document_layout, _verbatim_source, document_reply_html
 
@@ -22,6 +22,25 @@ def run_checks():
             page.draw_line((230,230),(210,250))
             page.draw_line((210,250),(190,230))
             assert diagram_regions(page), "connected diagonal strokes were not grouped"
+            assert _ordered_labels([
+                {"text":"الثاني","box":[500,500,600,550]},
+                {"text":"الأول","box":[100,100,200,150]},
+                {"text":"غير محدد","box":[0,0,0,0]}])==["الأول","الثاني","غير محدد"]
+            assert _arabic_counts("\ufefb") == _arabic_counts("لا")
+            try:
+                _ordered_labels([{"text":"أ","box":[1,1,20,20]},
+                                 {"text":"ب","box":[1,1,20,20]}])
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Conflicting figure labels accepted")
+            try:
+                _ordered_labels([{"text":"untranslated","box":[0,0,10,10]}])
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Untranslated figure label accepted")
+
             source.new_page(width=595,height=842)
             source.save(root/"source.pdf")
         with pdf.open(root/"source.pdf") as source:
@@ -36,6 +55,8 @@ def run_checks():
             assert 'data-source-page="1"' in html
             assert 'data-source-page="2"' not in html, "trailing blank retained"
             assert "source-art" in html
+            assert "background:#f3f7fb" not in html
+            assert "border-right:2.5pt" not in html
         render_bilingual_translation(raw,root/"source.pdf",root/"out.pdf",2)
         with pdf.open(root/"out.pdf") as output:
             text=" ".join(page.get_text() for page in output)
