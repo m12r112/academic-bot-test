@@ -937,7 +937,8 @@ def perform_slide_translation(j):
 def perform_mixed_element_translation(j,source,destination):
     """Repair missing elements, not already verified paragraphs or figures."""
     from gemini_service import check_cancelled
-    from pdf_preservation import MixedElementState, TranslationCheck, render_preserved_translation
+    from pdf_preservation import MixedElementState, TranslationCheck
+    from bilingual_chromium import render_bilingual_translation as render_preserved_translation
     import time as repair_time
     contents=source.read_bytes()
     fingerprint=hashlib.sha256(contents).hexdigest()
@@ -1030,7 +1031,8 @@ def perform_translation(j, suffix):
     source=j["dir"] / "prepared.pdf" if j["pages"][1] else j["file"]
     if not source.exists():
         raise ValueError("mixed document has not been prepared")
-    from pdf_preservation import render_preserved_translation, merge_translation_repair
+    from pdf_preservation import merge_translation_repair
+    from bilingual_chromium import render_bilingual_translation as render_preserved_translation
     from html_pilot import PilotFailure
     destination=j["dir"] / "translation-html.pdf"
     if not destination.exists() and not j.get("background_trial"):
