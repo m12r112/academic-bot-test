@@ -2196,3 +2196,7 @@ run_typography_checks()
 # Source-anchored figure labels and safe document reflow.
 from test_pdf_figure_flow import run_checks as run_figure_flow_checks
 run_figure_flow_checks()
+
+# Delivery retries use the saved PDF only.
+from test_telegram_delivery import run_checks as run_delivery_checks
+run_delivery_checks()
