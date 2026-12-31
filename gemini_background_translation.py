@@ -29,7 +29,10 @@ def follow_translation(api, checkpoint, source, submit, *, pause=time.sleep, max
         try:
             first=submit()
         except Exception as error:
-            if transport_failure(error)=="not_sent":
+            # A definite HTTP 400 means Google rejected the submission.
+            # Keep the checkpoint for ambiguous transport failures.
+            from gemini_service import error_code
+            if error_code(error)==400 or transport_failure(error)=="not_sent":
                 checkpoint.unlink()
             raise
         interaction_id=getattr(first,"id",None)
