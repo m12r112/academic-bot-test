@@ -2166,3 +2166,7 @@ print("BALANCED_SENTENCE_GROUPS_SOFT_WORD_TARGET_PASS")
 # Main-layout Chromium export regression (offline).
 from test_bilingual_chromium import run_checks as run_main_export_checks
 run_main_export_checks()
+
+# Offline compound-vector regression.
+from test_compound_vectors import run_checks as run_compound_checks
+run_compound_checks()
