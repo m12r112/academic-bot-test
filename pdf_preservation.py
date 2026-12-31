@@ -14,6 +14,7 @@ from html_translation import (PRINT_STYLE, _parts, _part_html, _text,
 from html_pilot import MODEL_END, PilotFailure
 from documents import slide_layout, is_reconstructed_page, mixed_rebuilt
 from arabic_style import font_css, style_runs, block_style, style_css, styled_paragraph
+from pdf_figure_labels import annotated_figure
 from pdf_typography import source_prose, highlight_translation, highlight_for_rect, highlights, insert_pair, paint_source_annotations
 
 ARABIC=re.compile(r"[\u0621-\u064a]")
@@ -1212,7 +1213,7 @@ _IMG=re.compile(r"<img\b[^>]*>",re.I)
 _ATTR=re.compile(r"""\b(src|data-academic-ar-labels)\s*=\s*(?:"([^"]*)"|'([^']*)')""",re.I)
 
 
-def _figure_additions(part,base,figures,*,keep_unlabeled=False):
+def _figure_additions(part,base,figures,archive=None,*,keep_unlabeled=False):
     """Use the original graphic once, laying Arabic on it only if safe."""
     entries={}
     def take(m):
@@ -1243,18 +1244,15 @@ def _figure_additions(part,base,figures,*,keep_unlabeled=False):
             entries[n]=None
             return ""
         r=figures[n-1]
-        pix=base.get_pixmap(clip=r,matrix=pdf.Matrix(2,2),alpha=False)
-        try:
-            png=None if names else pix.tobytes("png")
-        except (ValueError,TypeError,RuntimeError,KeyError,IndexError):
-            # The labels are valid but cannot be anchored safely. Keep the
-            # source figure and print the existing translations below it.
-            png=None
-        expanded=bool(png and pdf.Pixmap(png).width>pix.width+3)
-        if png and mixed_rebuilt(base.parent) and len(png)>500000:
-            jpeg=pdf.Pixmap(png).tobytes("jpeg",jpg_quality=94)
-            if len(jpeg)<len(png)*.45:
-                png=jpeg
+        # Prefer source-coordinate labels, with native PDF text and individual
+        # callouts for crowded drawings. Legacy replies without boxes use captions.
+        png=annotated_figure(base,r,rows,archive,_pair_story) if names and archive is not None else None
+        expanded=False
+        if png:
+            with pdf.open(stream=png,filetype="pdf") as panel:
+                expanded=(panel[0].rect.width>r.width+1 or panel[0].rect.height>r.height+1)
+        elif not names:
+            png=base.get_pixmap(clip=r,matrix=pdf.Matrix(2,2),alpha=False).tobytes("png")
         entries[n]=(r,png,names,expanded)
         return ""
     return _IMG.sub(take,part),[item for item in entries.values() if item is not None]
@@ -1287,6 +1285,13 @@ def _figure_only_entries(part,page_number,figures):
 
 
 def _replace_annotated_figure(page,rect,png,expanded,room=None):
+    if png.startswith(b"%PDF"):
+        bounds=room or rect
+        with pdf.open(stream=png,filetype="pdf") as panel:
+            if expanded:
+                page.draw_rect((rect+pdf.Rect(-1,-1,1,1))&page.rect,color=None,fill=(1,1,1),overlay=True)
+            page.show_pdf_page(bounds,panel,0,keep_proportion=True)
+        return
     if expanded:
         # Erase the untranslated original, including antialiased edge pixels.
         # An optional blank margin permits a larger, top-aligned annotated image.
@@ -1328,7 +1333,7 @@ def _render_figure_only(out,original,base,source_page,part,archive,figures):
     """Retain running headers and replace each labeled figure exactly once."""
     entries=_figure_only_entries(part,source_page.number+1,figures)
     labeled="".join(tag for tag,has_labels in entries.values() if has_labels)
-    _,additions=_figure_additions(labeled,source_page,figures)
+    _,additions=_figure_additions(labeled,source_page,figures,archive)
     out.insert_pdf(original,from_page=base.number,to_page=base.number)
     output_index=len(out)-1
     for rect,png,names,expanded in additions:
@@ -1409,7 +1414,7 @@ def _paired_page(out,original,base,part,archive,prepare,figures=(),strict=False)
     if any(bands[i][0].y0<bands[i-1][0].y1-2 for i in range(1,len(bands))):
         # Sentence split within an original physical line: use pair continuation.
         return False
-    part,additions=_figure_additions(_canonical_articles(part),base,figures)
+    part,additions=_figure_additions(_canonical_articles(part),base,figures,archive)
     vector_regions={tuple(r) for r in _framed_vector_regions(base)} if strict else set()
     protected=set()
     if strict:
@@ -1742,18 +1747,65 @@ def _plain_badge_flow(page,figures):
     return bool(probe.samples) and sum(v>=240 for v in probe.samples)/len(probe.samples)>=.70
 
 
+def _label_vector_panel(base,band,clip,source_text,rendered,archive):
+    # Older cached replies contain slash-separated translations for vector labels.
+    # Pair only when the original labels and translated segments match in count.
+    labels=[]
+    for block in base.get_text("dict",flags=pdf.TEXTFLAGS_TEXT)["blocks"]:
+        for line in block.get("lines",()):
+            r=pdf.Rect(line["bbox"])
+            label="".join(s["text"] for s in line["spans"]).strip()
+            if label and (r&band).get_area()>=.93*r.get_area() and not _verbatim_source(label):
+                labels.append((r,label))
+    labels.sort(key=lambda item:(round(item[0].y0/10),item[0].x0))
+    normalize_text=lambda s:re.sub(r"\s+"," ",s).strip()
+    if not labels or normalize_text(" / ".join(t for _,t in labels))!=normalize_text(source_text):
+        return None
+    translations=re.split(r"\s+/\s+",_text(rendered).strip())
+    if len(translations)!=len(labels) or any(not ARABIC.search(t) for t in translations):
+        return None
+    rows=[]
+    for (r,_),translation in zip(labels,translations):
+        r=r&clip
+        box=[round(1000*(v-(clip.x0 if k%2==0 else clip.y0))/(clip.width if k%2==0 else clip.height))
+             for k,v in enumerate(r)]
+        rows.append({"box":box,"text":translation})
+    return annotated_figure(base,clip,rows,archive,_pair_story)
+
+
 def _prose_flow(page,figures):
-    # Only reflow ordinary single-column text. Keep artwork and slide geometry native.
-    if page.rotation or page.rect.width>=page.rect.height or figures or is_reconstructed_page(page):
+    # Repaginate ordinary documents only when every graphic is accounted for.
+    if page.rotation or page.rect.width>=page.rect.height or is_reconstructed_page(page):
         return False
-    if page.get_image_info() or any(z=="bottom" for z,_ in _running_chrome(page.parent)):
+    probe=page.get_pixmap(matrix=pdf.Matrix(.15,.15),alpha=False)
+    if not probe.samples or sum(v>=240 for v in probe.samples)/len(probe.samples)<.70:
         return False
-    marks=highlights(page)
-    if any(not any((pdf.Rect(d["rect"])&r).get_area()>=.95*pdf.Rect(d["rect"]).get_area()
-                   for r,_ in marks) for d in page.get_drawings()):
+    from compound_vectors import compound_regions
+    frames=_framed_vector_regions(page)
+    regions=[*figures,*frames,*compound_regions(page,frames)]
+    badges=[entry[0] for entry in _native_badges(page)]
+    def covered(r,boxes):
+        if r.is_empty:
+            r=r+pdf.Rect(-.5,-.5,.5,.5)
+        return any((r&box).get_area()>=.96*max(r.get_area(),.01) for box in boxes)
+    if any(not covered(pdf.Rect(im["bbox"]),[*regions,*badges]) for im in page.get_image_info()):
+        return False
+    marks=[r for r,_ in highlights(page)]
+    for drawing in page.get_drawings():
+        r=pdf.Rect(drawing["rect"])
+        if covered(r,[*regions,*marks,*badges]):
+            continue
+        if drawing.get("fill")== (1.,1.,1.) and r.get_area()>=.95*page.rect.get_area():
+            continue
+        if r.height<20 and (r.y1<page.rect.height*.08 or r.y0>page.rect.height*.92):
+            continue
         return False
     _,bands,_=_document_layout(page)
-    return bool(bands) and all(bands[i][0].y0>=bands[i-1][0].y1-2 for i in range(1,len(bands)))
+    if not bands or any(bands[k][0].y0<bands[k-1][0].y1-2 for k in range(1,len(bands))):
+        return False
+    # Image content must not also be emitted as an independent text band.
+    return not any((r&box).get_area()>.05*box.get_area()
+                   for r in figures for box,_ in bands if box.get_area()>0)
 
 
 def _paired_continuation(out,source,base,part,archive,prepare,figures,flow=None):
@@ -1762,9 +1814,12 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures,flow=None)
     _,bands,_=_document_layout(base)
     if not bands:
         return False
-    part,art=_figure_additions(_canonical_articles(part),base,figures,keep_unlabeled=mixed_rebuilt(base.parent))
+    part,art=_figure_additions(_canonical_articles(part),base,figures,archive,keep_unlabeled=mixed_rebuilt(base.parent))
     vector_regions={tuple(r) for r in _framed_vector_regions(base)}
     bands,part,protected=_protected_render_pairs(base,bands,part)
+    protected.update(tuple(r) for r in _framed_vector_regions(base)
+                     if not any((r&box).get_area()>.05*min(r.get_area(),box.get_area())
+                                for box,_ in bands if box.get_area()>0))
     vector_regions.update(protected)
     typography=style_runs(base,bands)
     matches=list(_PAIR_RE.finditer(part))
@@ -1887,7 +1942,13 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures,flow=None)
         scale=min(1,width/clip.width)
         photo_w=clip.width*scale
         photo_h=clip.height*scale
-        if label_image:
+        panel_pdf=bool(label_image and label_image.startswith(b"%PDF"))
+        if panel_pdf:
+            with pdf.open(stream=label_image,filetype="pdf") as panel:
+                pw,ph=panel[0].rect.width,panel[0].rect.height
+            photo_w=min(width,max(photo_w,pw))
+            photo_h=photo_w*ph/pw
+        elif label_image:
             raster=pdf.Pixmap(label_image)
             photo_w=min(width,max(photo_w,raster.width/2))
             photo_h=photo_w*raster.height/raster.width
@@ -1956,7 +2017,10 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures,flow=None)
         if page is None or y+size>page.rect.height-24:
             page,y=new_sheet(size)
         rect=pdf.Rect(x,y,x+photo_w,y+photo_h)
-        if label_image:
+        if panel_pdf:
+            with pdf.open(stream=label_image,filetype="pdf") as panel:
+                page.show_pdf_page(rect,panel,0)
+        elif label_image:
             page.insert_image(rect,stream=label_image,keep_proportion=False)
         else:
             draw_source(rect)
@@ -1973,7 +2037,7 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures,flow=None)
             if spare<0:
                 raise PilotFailure("pdf_integrity")
         y+=size
-    pending=sorted(art,key=lambda item:(item[0].y0,item[0].x0)) if mixed_rebuilt(base.parent) else []
+    pending=sorted(art,key=lambda item:(item[0].y0,item[0].x0)) if flow is not None or mixed_rebuilt(base.parent) else []
     # Unlabelled vector diagrams also need their own intact source clip.
     pending_vectors=sorted((pdf.Rect(r) for r in protected
                             if not any((pdf.Rect(r)&box).get_area()>.05*min(pdf.Rect(r).get_area(),box.get_area())
@@ -2033,13 +2097,18 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures,flow=None)
             reflow,source_mark=source_prose(base,clip,source_text)
             if highlights(base) and not source_mark:
                 reflow=None
+        if tuple(bands[a-1][0]) in vector_regions and not badge:
+            panel=_label_vector_panel(base,bands[a-1][0],clip,source_text,rendered,archive)
+            if panel:
+                place(clip,None,panel)
+                continue
         place(clip,rendered,listed=bool(_LIST_START.match(english)) or a!=b,badge=badge,english=reflow)
 
     if start!=len(bands)+1:
         raise PilotFailure("content_missing")
     for rect in pending_vectors:
         place(rect,None)
-    for item in (pending if mixed_rebuilt(base.parent) else art):
+    for item in (pending if flow is not None or mixed_rebuilt(base.parent) else art):
         place_art(item)
     if flow is not None and page is not None:
         flow.update(index=len(out)-1,size=tuple(base.rect)[2:],y=y,
