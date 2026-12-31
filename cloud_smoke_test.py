@@ -2182,3 +2182,7 @@ with pdf.open() as figure_doc:
     else:
         raise AssertionError("Invalid Arabic label was accepted")
 print("FIGURE_LABEL_CAPTION_FALLBACK_PASS")
+
+# Offline bilingual HTML/Chromium regression.
+from test_bilingual_chromium import run_checks as run_bilingual_checks
+run_bilingual_checks()
