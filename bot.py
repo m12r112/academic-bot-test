@@ -1670,7 +1670,8 @@ async def process(bot, j, kind, suffix=None, single=None):
 
 async def delivery_failed(bot,j,error):
     j["failure_phase"]="telegram_delivery"
-    save_job_failure(j,error)
+    diagnostic=save_job_failure(j,error)
+    print("Telegram delivery unconfirmed:",diagnostic["error_types"],diagnostic["http"],flush=True)
     persist(j,"delivery_pending")
     j["stage"]="delivery_pending"
     try:
