@@ -2192,3 +2192,7 @@ run_resume_checks()
 # Offline bilingual typography regression.
 from test_pdf_typography import run_checks as run_typography_checks
 run_typography_checks()
+
+# Source-anchored figure labels and safe document reflow.
+from test_pdf_figure_flow import run_checks as run_figure_flow_checks
+run_figure_flow_checks()
