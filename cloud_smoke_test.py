@@ -2174,3 +2174,7 @@ run_compound_checks()
 # Offline figure label fallback regression.
 from test_figure_label_fallback import run_checks as run_label_checks
 run_label_checks()
+
+# Offline complete-reply resume regression.
+from test_cached_figure_resume import run_checks as run_resume_checks
+run_resume_checks()
