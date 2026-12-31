@@ -2162,3 +2162,7 @@ with pdf.open() as source:
     _,_,blocks=_document_layout(page)
     assert [t for _,_,t in blocks]==["One. Two. Three. Four.","Five. Six. Seven."],blocks
 print("BALANCED_SENTENCE_GROUPS_SOFT_WORD_TARGET_PASS")
+
+# Main-layout Chromium export regression (offline).
+from test_bilingual_chromium import run_checks as run_main_export_checks
+run_main_export_checks()
