@@ -551,6 +551,75 @@ def _framed_vector_regions(page):
     return [r for r in regions if not any(q.get_area()>r.get_area() and q.contains(r) for q in regions)]
 
 
+
+def _protected_render_pairs(page,bands,part):
+    """Coalesce only at render time so saved translation IDs remain valid."""
+    from compound_vectors import compound_regions
+    regions=compound_regions(page,_framed_vector_regions(page))
+    if not regions:
+        return bands,part,set()
+    matches=list(_PAIR_RE.finditer(part))
+    if not matches:
+        return bands,part,set()
+    boxes=[]
+    for m in matches:
+        a,b=int(m[1]),int(m[2])
+        if not 1<=a<=b<=len(bands):
+            return bands,part,set()
+        r=pdf.Rect(bands[a-1][0])
+        for box,_ in bands[a:b]:
+            r|=box
+        boxes.append(r)
+    free={tuple(region) for region in regions
+          if not any((region&r).get_area()>.05*min(region.get_area(),r.get_area())
+                     for r in boxes if r.get_area()>0)}
+    groups={}
+    occupied=set()
+    for region in regions:
+        inside=[i for i,r in enumerate(boxes) if r.get_area()>0
+                and (region&r).get_area()>=.92*r.get_area()]
+        if not inside or any(i in occupied for i in inside):
+            continue
+        if inside!=list(range(inside[0],inside[-1]+1)):
+            continue
+        if any((region&r).get_area()>.08*r.get_area() for i,r in enumerate(boxes)
+               if i not in inside and r.get_area()>0):
+            continue
+        groups[inside[0]]=(inside,region)
+        occupied.update(inside)
+    if not groups:
+        return bands,part,free
+    rebuilt=[]
+    replacements={}
+    protected=set()
+    i=0
+    while i<len(matches):
+        group,region=groups.get(i,([i],None))
+        start=len(rebuilt)+1
+        if region is not None:
+            source=[t for j in group for _,t in bands[int(matches[j][1])-1:int(matches[j][2])]]
+            body="".join(matches[j][3] for j in group)
+            # Preserve the full source clip, including strokes and atom labels.
+            label=" / ".join(source) if _text(body) else source[0]
+            rebuilt.append((region,label))
+            protected.add(tuple(region))
+        else:
+            m=matches[i]
+            rebuilt.extend(bands[int(m[1])-1:int(m[2])])
+            body=m[3]
+        end=len(rebuilt)
+        replacements[i]=f'<article data-pair="{start}-{end}">{body}</article>'
+        for j in group[1:]:
+            replacements[j]=""
+        i=group[-1]+1
+    index=0
+    def replace(match):
+        nonlocal index
+        value=replacements[index]
+        index+=1
+        return value
+    return rebuilt,_PAIR_RE.sub(replace,part),protected|free
+
 def _atomic_vector_bands(page,bands):
     """A source diagram is a single PDF clip, even if its glyphs are separate."""
     regions=_framed_vector_regions(page)
@@ -1293,9 +1362,15 @@ def _paired_page(out,original,base,part,archive,prepare,figures=(),strict=False)
     if any(bands[i][0].y0<bands[i-1][0].y1-2 for i in range(1,len(bands))):
         # Sentence split within an original physical line: use pair continuation.
         return False
-    typography=style_runs(base,bands)
-    vector_regions={tuple(r) for r in _framed_vector_regions(base)} if strict else set()
     part,additions=_figure_additions(_canonical_articles(part),base,figures)
+    vector_regions={tuple(r) for r in _framed_vector_regions(base)} if strict else set()
+    protected=set()
+    if strict:
+        bands,part,protected=_protected_render_pairs(base,bands,part)
+        vector_regions.update(protected)
+        if any(not panel.contains(pdf.Rect(r)) for r in protected):
+            return False
+    typography=style_runs(base,bands)
     matches=list(_PAIR_RE.finditer(part))
     if not matches:
         raise PilotFailure("content_missing")
@@ -1318,7 +1393,7 @@ def _paired_page(out,original,base,part,archive,prepare,figures=(),strict=False)
     footer=min(h-2,max(panel.y1,max((r.y1+2 for r in figures),default=0)))
     white_cards=[d["rect"] for d in base.get_drawings() if d.get("fill")== (1.,1.,1.)
                  and d["rect"].get_area()>w*h*.07]
-    obstacles=[]
+    obstacles=[pdf.Rect(r) for r in protected]
     for kind,coords in base.get_bboxlog():
         if kind in {"fill-image","fill-path","stroke-path","fill-shade"}:
             box=pdf.Rect(coords)&base.rect
@@ -1352,7 +1427,8 @@ def _paired_page(out,original,base,part,archive,prepare,figures=(),strict=False)
             item='<div style="'+style_css(style)+'">'+item+"</div>"
         edge=bands[b-1][0].y1
         next_y=bands[b][0].y0 if b<len(bands) else panel.y1
-        if a==b and not _LIST_START.match(bands[a-1][1]) and "<img" not in item.lower():
+        if (a==b and tuple(bands[a-1][0]) not in vector_regions
+                and not _LIST_START.match(bands[a-1][1]) and "<img" not in item.lower()):
             right=lane[0]-12 if lane and edge>=lane[1] else panel.x1-12
             if body_bounds:
                 right=min(right,body_bounds[1])
@@ -1619,9 +1695,11 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures,flow=None)
     _,bands,_=_document_layout(base)
     if not bands:
         return False
-    typography=style_runs(base,bands)
-    vector_regions={tuple(r) for r in _framed_vector_regions(base)}
     part,art=_figure_additions(_canonical_articles(part),base,figures,keep_unlabeled=mixed_rebuilt(base.parent))
+    vector_regions={tuple(r) for r in _framed_vector_regions(base)}
+    bands,part,protected=_protected_render_pairs(base,bands,part)
+    vector_regions.update(protected)
+    typography=style_runs(base,bands)
     matches=list(_PAIR_RE.finditer(part))
     if not matches or _text(_PAIR_RE.sub("",part)):
         raise PilotFailure("content_missing")
@@ -1809,6 +1887,11 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures,flow=None)
                 raise PilotFailure("pdf_integrity")
         y+=size
     pending=sorted(art,key=lambda item:(item[0].y0,item[0].x0)) if mixed_rebuilt(base.parent) else []
+    # Unlabelled vector diagrams also need their own intact source clip.
+    pending_vectors=sorted((pdf.Rect(r) for r in protected
+                            if not any((pdf.Rect(r)&box).get_area()>.05*min(pdf.Rect(r).get_area(),box.get_area())
+                                       for box,_ in bands if box.get_area()>0)),
+                           key=lambda r:(r.y0,r.x0))
     def place_art(item):
         r,png,names,expanded=item
         if png:
@@ -1832,6 +1915,9 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures,flow=None)
         prev_same=a>1 and bands[a-2][0].y1>bands[a-1][0].y0+2
         next_same=b<len(bands) and bands[b][0].y0<bands[b-1][0].y1-2
         clip=(clip+pdf.Rect(0 if prev_same else -2,-1,0 if next_same else 2,1))&base.rect
+        # Keep standalone vector artwork in source order as a single clip.
+        while pending_vectors and pending_vectors[0].y0<clip.y0-2:
+            place(pending_vectors.pop(0),None)
         # In a mixed slide, keep the diagram before its caption and retain
         # the source vertical order instead of appending every picture at end.
         while pending and pending[0][0].y0<clip.y0-2:
@@ -1853,6 +1939,8 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures,flow=None)
 
     if start!=len(bands)+1:
         raise PilotFailure("content_missing")
+    for rect in pending_vectors:
+        place(rect,None)
     for item in (pending if mixed_rebuilt(base.parent) else art):
         place_art(item)
     if flow is not None and page is not None:
