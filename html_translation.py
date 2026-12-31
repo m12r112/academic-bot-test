@@ -337,7 +337,7 @@ def _draw_label_arrow(page,origin,anchor):
         page.draw_polyline([left,anchor,right],color=ink,width=width,lineCap=1,lineJoin=1)
 
 
-def _localized_crop(pixels, raw):
+def _localized_crop_anchored(pixels, raw):
     """Add smaller Arabic to empty space on any of the 4 sides around each label."""
     labels=json.loads(raw)
     if not isinstance(labels,list) or not 1<=len(labels)<=40:
@@ -422,6 +422,51 @@ def _localized_crop(pixels, raw):
                     anchor=pdf.Point(gutter+(r.x0 if is_left else r.x1),top+(r.y0+r.y1)/2)
                     _draw_label_arrow(q,origin,anchor)
             return q.get_pixmap(alpha=False).tobytes("png")
+
+
+
+def _figure_caption_crop(pixels, labels):
+    """Keep the source graphic and place unanchored translations below it."""
+    width=max(320,pixels.width)
+    scale=min(1,width/pixels.width)
+    image_width,image_height=pixels.width*scale,pixels.height*scale
+    rows="".join("<p>"+escape(label["text"].strip())+"</p>" for label in labels)
+    html='<div dir="rtl"><p><b>تسميات الشكل</b></p>'+rows+"</div>"
+    css="div, p {margin:0; padding:0} p {font-size:17pt; line-height:1.25; margin-bottom:5pt; color:#111}"
+    more,filled=pdf.Story(html,user_css=css).place(pdf.Rect(0,0,width-24,100000))
+    if more:
+        raise ValueError("figure caption cannot fit")
+    caption_height=max(40,filled[3]+16)
+    with pdf.open() as doc:
+        page=doc.new_page(width=width,height=image_height+caption_height+12)
+        x=(width-image_width)/2
+        page.insert_image(pdf.Rect(x,0,x+image_width,image_height),pixmap=pixels)
+        spare,_=page.insert_htmlbox(pdf.Rect(12,image_height+6,width-12,image_height+6+caption_height),
+                                    html,css=css,scale_low=1)
+        if spare<0:
+            raise ValueError("figure caption cannot fit")
+        return page.get_pixmap(alpha=False).tobytes("png")
+
+
+def _localized_crop(pixels, raw):
+    """Use a caption when label text is valid but its coordinates are unusable."""
+    labels=json.loads(raw)
+    if not isinstance(labels,list) or not 1<=len(labels)<=40:
+        raise ValueError("labels")
+    for label in labels:
+        if (not isinstance(label,dict) or not isinstance(label.get("text"),str)
+                or len(label["text"])>220 or not re.search(r"[\u0621-\u064a]",label["text"])):
+            raise ValueError("invalid label")
+    try:
+        for label in labels:
+            _figure_box(label.get("box"),pixels)
+    except (ValueError,TypeError,KeyError):
+        return _figure_caption_crop(pixels,labels)
+    try:
+        return _localized_crop_anchored(pixels,raw)
+    except ValueError:
+        # Valid text can still fail to fit a crowded side callout.
+        return _figure_caption_crop(pixels,labels)
 
 
 def slide_originals(source):
