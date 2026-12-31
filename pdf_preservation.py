@@ -14,6 +14,7 @@ from html_translation import (PRINT_STYLE, _parts, _part_html, _text,
 from html_pilot import MODEL_END, PilotFailure
 from documents import slide_layout, is_reconstructed_page, mixed_rebuilt
 from arabic_style import font_css, style_runs, block_style, style_css, styled_paragraph
+from pdf_typography import source_prose, highlight_translation, highlight_for_rect, highlights, insert_pair, paint_source_annotations
 
 ARABIC=re.compile(r"[\u0621-\u064a]")
 CSS=PRINT_STYLE+"""
@@ -477,6 +478,8 @@ def _verbatim_source(text):
     return _immutable(text) or _scientific_verbatim(text)
 
 def _translation_complete(body, english):
+    if "\ufffd" in body or ("□" in body and "□" not in english):
+        return False
     arabic_chars=len(ARABIC.findall(body))
     if arabic_chars==0:
         return False
@@ -1135,8 +1138,9 @@ def merge_translation_repair(first,repair,count,pages):
 
 def _pair_story(part,archive):
     style=font_css(archive)+"\n"+CSS+"""
-    body {font-family:AcademicSans,sans-serif;font-size:17pt;line-height:1.24;color:#203749}
+    body {font-family:AcademicSans,sans-serif;font-size:17pt;line-height:1.24;color:#203749;text-align:justify}
     p,ul,ol,h1,h2,h3,h4 {margin:0;padding:0}
+    p {text-align:justify}
     h1,h2,h3,h4 {font-size:19pt}
     """
     return pdf.Story('<html><body dir="rtl">'+part+'</body></html>',user_css=style,archive=archive)
@@ -1241,7 +1245,7 @@ def _figure_additions(part,base,figures,*,keep_unlabeled=False):
         r=figures[n-1]
         pix=base.get_pixmap(clip=r,matrix=pdf.Matrix(2,2),alpha=False)
         try:
-            png=_localized_crop(pix,raw) if names else pix.tobytes("png")
+            png=None if names else pix.tobytes("png")
         except (ValueError,TypeError,RuntimeError,KeyError,IndexError):
             # The labels are valid but cannot be anchored safely. Keep the
             # source figure and print the existing translations below it.
@@ -1299,7 +1303,7 @@ def _replace_annotated_figure(page,rect,png,expanded,room=None):
 
 def _figure_caption(out,index,rect,names,archive):
     """Place existing Arabic labels in blank space or on a continuation page."""
-    note='<p dir="rtl">'+escape(" / ".join(names))+"</p>"
+    note='<p dir="rtl" style="font-size:14pt">'+escape(" / ".join(names))+"</p>"
     page=out[index]
     left,right=24,page.rect.width-24
     more,filled=_pair_story(note,archive).place(pdf.Rect(0,0,right-left,600))
@@ -1398,6 +1402,7 @@ def _corner_elements(base,figures,footer,steps):
 
 
 def _paired_page(out,original,base,part,archive,prepare,figures=(),strict=False):
+    marks=highlights(base)
     panel,bands,_=_document_layout(base) if strict else (*_layout_bands(base,strict),None)
     if not bands or panel is None:
         return False
@@ -1462,6 +1467,10 @@ def _paired_page(out,original,base,part,archive,prepare,figures=(),strict=False)
                 raise PilotFailure("content_missing")
             continue
         item=prepare(m[3])
+        mark_rect=pdf.Rect(bands[a-1][0])
+        for r,_ in bands[a:b]:
+            mark_rect|=r
+        item=highlight_translation(item,highlight_for_rect(base,mark_rect,marks))
         if tuple(bands[a-1][0]) not in vector_regions:
             item=_with_list_marker(item,bands[a-1][1])
         if "AcademicSans" not in item and "AcademicSerif" not in item:
@@ -1470,7 +1479,8 @@ def _paired_page(out,original,base,part,archive,prepare,figures=(),strict=False)
         edge=bands[b-1][0].y1
         next_y=bands[b][0].y0 if b<len(bands) else panel.y1
         if (a==b and tuple(bands[a-1][0]) not in vector_regions
-                and not _LIST_START.match(bands[a-1][1]) and "<img" not in item.lower()):
+                and not _LIST_START.match(bands[a-1][1]) and "<img" not in item.lower()
+                and "data-source-highlight" not in item):
             right=lane[0]-12 if lane and edge>=lane[1] else panel.x1-12
             if body_bounds:
                 right=min(right,body_bounds[1])
@@ -1513,7 +1523,7 @@ def _paired_page(out,original,base,part,archive,prepare,figures=(),strict=False)
     for r,png,names,expanded in additions:
         if png:
             continue
-        note='<p dir="rtl" style="font-size:10pt">'+escape(" / ".join(names))+"</p>"
+        note='<p dir="rtl" style="font-size:14pt">'+escape(" / ".join(names))+"</p>"
         width=r.width-8
         more,filled=_pair_story(note,archive).place(pdf.Rect(0,0,width,150))
         if more:
@@ -1560,8 +1570,8 @@ def _paired_page(out,original,base,part,archive,prepare,figures=(),strict=False)
             bg=pdf.Rect(panel.x0,y,edge,y+height)
             rect=pdf.Rect(left,y,min(edge-12,normal_right),y+height)
         page.draw_rect(bg,color=None,fill=(1,1,1))
-        spare,_=page.insert_htmlbox(pdf.Rect(rect.x0+3,rect.y0+1,rect.x1-3,rect.y1-1),
-                                    _pair_story(item,archive),scale_low=1)
+        spare,_=insert_pair(page,pdf.Rect(rect.x0+3,rect.y0+1,rect.x1-3,rect.y1-1),
+                                item,_pair_story(item,archive))
         if spare<0:
             raise PilotFailure("pdf_integrity")
         cursor=cut
@@ -1732,8 +1742,23 @@ def _plain_badge_flow(page,figures):
     return bool(probe.samples) and sum(v>=240 for v in probe.samples)/len(probe.samples)>=.70
 
 
+def _prose_flow(page,figures):
+    # Only reflow ordinary single-column text. Keep artwork and slide geometry native.
+    if page.rotation or page.rect.width>=page.rect.height or figures or is_reconstructed_page(page):
+        return False
+    if page.get_image_info() or any(z=="bottom" for z,_ in _running_chrome(page.parent)):
+        return False
+    marks=highlights(page)
+    if any(not any((pdf.Rect(d["rect"])&r).get_area()>=.95*pdf.Rect(d["rect"]).get_area()
+                   for r,_ in marks) for d in page.get_drawings()):
+        return False
+    _,bands,_=_document_layout(page)
+    return bool(bands) and all(bands[i][0].y0>=bands[i-1][0].y1-2 for i in range(1,len(bands)))
+
+
 def _paired_continuation(out,source,base,part,archive,prepare,figures,flow=None):
     """Keep English and Arabic together even if the source cannot be reflowed."""
+    marks=highlights(base)
     _,bands,_=_document_layout(base)
     if not bands:
         return False
@@ -1792,7 +1817,7 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures,flow=None)
             return None
         return max(21, filled_fit[3] + 4)
 
-    def place(clip,html,label_image=None,listed=False,badge=None):
+    def place(clip,html,label_image=None,listed=False,badge=None,english=None):
         # A source badge repeats its actual image behind the translated text;
         # never rasterize the Arabic or retain the English within its copy.
         badge_html=None
@@ -1840,6 +1865,24 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures,flow=None)
                     badge_h=max(r.height,filled[3]+9)
                 clip=clip|r
         nonlocal page,y
+        if english:
+            heights=[]
+            for fragment in (english,html):
+                more,filled=_pair_story(fragment,archive).place(pdf.Rect(0,0,arabic_width-4,1600))
+                if more:
+                    raise PilotFailure("pdf_overflow")
+                heights.append(max(20,filled[3]+5))
+            size=sum(heights)+10
+            if page is None or y+size>page.rect.height-24:
+                page,y=new_sheet(size)
+            for fragment,h in zip((english,html),heights):
+                spare,_=insert_pair(page,pdf.Rect(arabic_left,y,arabic_right,y+h),
+                    fragment,_pair_story(fragment,archive))
+                if spare<0:
+                    raise PilotFailure("pdf_integrity")
+                y+=h
+            y+=10
+            return
         width=w-48
         scale=min(1,width/clip.width)
         photo_w=clip.width*scale
@@ -1857,8 +1900,10 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures,flow=None)
                                     rect.x0+(box.x1-clip.x0)*scale,rect.y0+(box.y1-clip.y0)*scale)
                 page.insert_image(mapped(r),pixmap=badge_pix,keep_proportion=False)
                 page.show_pdf_page(mapped(source_clip),source,base.number,clip=source_clip)
+                paint_source_annotations(page,base,source_clip,mapped(source_clip))
             else:
                 page.show_pdf_page(rect,source,base.number,clip=clip)
+                paint_source_annotations(page,base,clip,rect)
         # Put Arabic opposite (to the right of) English only when the entire
         # translation fits on ONE single line with zero wrapping.
         side_gap=10
@@ -1886,8 +1931,8 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures,flow=None)
             rect=pdf.Rect(x,y,x+photo_w,y+photo_h)
             draw_source(rect)
             tx0=max(arabic_left,x+photo_w+side_gap)
-            spare,_=page.insert_htmlbox(pdf.Rect(tx0,y,arabic_right,y+side_h),
-                                       _pair_story(html,archive),scale_low=1)
+            spare,_=insert_pair(page,pdf.Rect(tx0,y,arabic_right,y+side_h),
+                                       html,_pair_story(html,archive))
             if spare<0:
                 raise PilotFailure("pdf_integrity")
             y+=size
@@ -1923,8 +1968,8 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures,flow=None)
                 raise PilotFailure("pdf_integrity")
         offset=badge_h+4 if badge_html else 0
         if html:
-            spare,_=page.insert_htmlbox(pdf.Rect(arabic_left,y+photo_h+2+offset,arabic_right,y+photo_h+text_h+offset),
-                                       _pair_story(html,archive),scale_low=1)
+            spare,_=insert_pair(page,pdf.Rect(arabic_left,y+photo_h+2+offset,arabic_right,y+photo_h+text_h+offset),
+                                html,_pair_story(html,archive))
             if spare<0:
                 raise PilotFailure("pdf_integrity")
         y+=size
@@ -1939,7 +1984,7 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures,flow=None)
         if png:
             place(r,None,png)
         elif names:
-            note='<p dir="rtl">'+escape(" / ".join(names))+"</p>"
+            note='<p dir="rtl" style="font-size:14pt">'+escape(" / ".join(names))+"</p>"
             place(r,note)
         else:
             place(r,None)
@@ -1972,6 +2017,7 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures,flow=None)
             continue
         english=bands[a-1][1]
         rendered=prepare(m[3])
+        rendered=highlight_translation(rendered,highlight_for_rect(base,clip,marks))
         if tuple(bands[a-1][0]) not in vector_regions:
             rendered=_with_list_marker(rendered,english)
         if "AcademicSans" not in rendered and "AcademicSerif" not in rendered:
@@ -1980,7 +2026,14 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures,flow=None)
         source_text=" ".join(v for _,v in bands[a-1:b])
         badge=next((entry for entry in badges if source_text.startswith(entry[2])
                     and (entry[1]&clip).get_area()>=.9*entry[1].get_area()),None)
-        place(clip,rendered,listed=bool(_LIST_START.match(english)) or a!=b,badge=badge)
+        reflow=None
+        if (flow is not None and not badge and tuple(bands[a-1][0]) not in vector_regions
+                and not _LIST_START.match(english) and not _verbatim_source(source_text)
+                and "<img" not in rendered.lower()):
+            reflow,source_mark=source_prose(base,clip,source_text)
+            if highlights(base) and not source_mark:
+                reflow=None
+        place(clip,rendered,listed=bool(_LIST_START.match(english)) or a!=b,badge=badge,english=reflow)
 
     if start!=len(bands)+1:
         raise PilotFailure("content_missing")
@@ -2011,7 +2064,7 @@ def render_preserved_translation(raw,source_path,destination,count,*,original_pa
         flow={}
         for i,part in enumerate(parts,1):
             base=original[i-1]
-            compact=bool(strict_pairs and _plain_badge_flow(source[i-1],figures.get(i,())))
+            compact=bool(strict_pairs and (_plain_badge_flow(source[i-1],figures.get(i,())) or _prose_flow(source[i-1],figures.get(i,()))))
             if not compact:
                 flow.clear()
             if (cover and i==1) or (strict_pairs and _closing(original,base)):
@@ -2027,8 +2080,8 @@ def render_preserved_translation(raw,source_path,destination,count,*,original_pa
                     raise PilotFailure("content_missing")
                 output.insert_pdf(original,from_page=i-1,to_page=i-1)
                 continue
-            if (original_path is None or original_path==source_path) and (
-                    not compact or (not flow and not _native_badges(base))):
+            if not (strict_pairs and figures.get(i)) and (original_path is None or original_path==source_path) and (
+                    not compact):
                 before=len(output)
                 try:
                     placed=_paired_page(output,original,base,part,archive,
