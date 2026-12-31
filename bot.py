@@ -25,7 +25,6 @@ from gemini_quota import QuotaWait, limits_file, reserve, register_429
 from office_intake import SUFFIXES, SIZE_CAP, UnsupportedOffice, export_pdf
 from gemini_service import call_with_service_retry, error_code, GeminiUnavailable, transport_failure
 from gemini_background_translation import BackgroundPending, BackgroundStopped
-from gemini_request_diagnostics import classify_rejection, request_summary
 
 if os.getenv("GITHUB_ACTIONS") != "true":
     load_dotenv(ROOT / ".env", encoding="utf-8-sig")
@@ -288,6 +287,7 @@ def document_response_schema(source, pages=None):
 
 
 def model_request(j, contents, mode, count, source_page=None, *, ocr_pages=None, repair_pages=None, repair_elements=None, raw_document=False):
+    from gemini_request_diagnostics import request_summary
     from gemini_service import check_cancelled,job_sleep,stop_requested
     check_cancelled(j)
     j.pop("model_result",None)
@@ -1183,6 +1183,7 @@ def nnext(gen):
     return next(gen, False)
 
 def save_job_failure(j, error):
+    from gemini_request_diagnostics import classify_rejection
     # Only known exception classes and numeric HTTP statuses; no exception text.
     known={"APIError","ClientError","ServerError","ConnectError","ConnectTimeout",
            "TimeoutError","ReadTimeout","WriteTimeout","PoolTimeout","TimedOut",
