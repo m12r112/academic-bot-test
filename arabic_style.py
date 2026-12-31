@@ -7,6 +7,7 @@ import os
 import re
 from html import escape
 import pymupdf as pdf
+from pdf_typography import clean_arabic
 
 @lru_cache(maxsize=4)
 def _oblique_font(path):
@@ -65,6 +66,7 @@ def _font_faces():
         for bold,weight in ((False,"normal"),(True,"bold")):
             name=stem+("-Bold.ttf" if bold else "-Regular.ttf")
             candidates=[Path("/usr/share/fonts/truetype/noto")/name,
+                        Path("/usr/share/fonts/truetype/dejavu")/("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"),
                         Path(os.environ.get("WINDIR","C:/Windows"))/"Fonts"/("arialbd.ttf" if bold else "arial.ttf")]
             path=next((p for p in candidates if p.is_file()),None)
             if path is None:
@@ -75,6 +77,8 @@ def _font_faces():
                 if italic:
                     data=_oblique_font(str(path))
                 fonts.append((family,weight,"italic" if italic else "normal",face,data))
+    if len(fonts)!=8:
+        raise RuntimeError("Arabic fonts unavailable")
     return fonts
 
 
@@ -147,6 +151,7 @@ _MARKER=re.compile(r"\[\[(/?)S(\d{1,3})\]\]",re.I)
 def styled_paragraph(text,base,exceptions):
     # Model can mark corresponding translated runs; only known source-derived
     # styles are applied. Never accept model HTML or CSS.
+    text=clean_arabic(text)
     chunks=[]
     cursor=0
     current=None
