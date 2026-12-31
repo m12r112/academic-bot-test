@@ -1919,7 +1919,17 @@ with tempfile.TemporaryDirectory() as d:
         doc.save(d/"mixed-source.pdf")
         render_preserved_translation(state.html(),d/"mixed-source.pdf",d/"mixed-output.pdf",36,strict_pairs=True)
         with pdf.open(d/"mixed-output.pdf") as result:
-            assert len(result)>=36 and any(re.search(r"[\u0621-\u064a]",page.get_text()) for page in result)
+            # Output pages may be fewer than source pages after safe reflow.
+            # Check content coverage instead of requiring one output sheet per source sheet.
+            from unicodedata import normalize
+            extracted=[normalize("NFKC",page.get_text()) for page in result]
+            compact="".join(re.sub(r"\s+","",text) for text in extracted)
+            first_count=compact.count("Anacademicparagraphaboutthermalenergy.")
+            second_count=compact.count("Aseparatestatementforthereader.")
+            arabic_count=sum(len(re.findall(r"[\u0621-\u064a]",text)) for text in extracted)
+            print(f"MIXED_REFLOW_COVERAGE pages={len(result)} first={first_count} second={second_count} arabic_chars={arabic_count}")
+            assert len(result)>0 and first_count>=36 and second_count>=36 and arabic_count>=36*2*8, (
+                f"pages={len(result)}, first={first_count}, second={second_count}, arabic_chars={arabic_count}")
         # Missing labels must never be synthesized by the bot; invalid
         # response figures or missing Arabic remain pending.
         negative=MixedElementState(doc)
