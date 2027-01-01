@@ -1,0 +1,155 @@
+"""Local validation and presentation of academic figure terminology."""
+import json
+import re
+from html import escape
+from unicodedata import category
+
+import pymupdf as pdf
+
+from arabic_style import font_css, science_markup, unsupported_glyphs
+
+_IDENTIFIER = re.compile(
+    r"(?<![\w])(?:\d+(?:,\d+)*-[A-Za-z][A-Za-z0-9]*|"
+    r"[A-Za-z][A-Za-z0-9]*-\d+(?:-\d+)*|"
+    r"(?:Eq|Fig|Table|Sec)\.\s*\d+(?:[-.]\d+)*)(?![\w])")
+
+
+def identifiers_preserved(original, translated):
+    """Keep scientific names, identifiers and numbered references verbatim."""
+    return all(token in translated for token in _IDENTIFIER.findall(original))
+
+
+def valid_text(text, *, arabic=False):
+    if not isinstance(text,str) or not text.strip() or len(text)>220:
+        return False
+    if any(c in "□\ufffd" or (category(c).startswith("C") and c not in "\n\t\r") for c in text):
+        return False
+    return not unsupported_glyphs(text) and (not arabic or bool(re.search(r"[\u0621-\u064a]",text)))
+
+
+def valid_terms(rows):
+    return (isinstance(rows,list) and len(rows)<=40 and all(
+        isinstance(r,dict) and valid_text(r.get("original")) and valid_text(r.get("text"),arabic=True)
+        and identifiers_preserved(r["original"],r["text"]) for r in rows))
+
+
+def safe_missed_box(page, box, existing):
+    """Accept a bounded visual region without cutting neighboring text lines."""
+    if (not isinstance(box,list) or len(box)!=4 or
+            any(type(v) is not int or not 0<=v<=1000 for v in box)):
+        return None
+    w,h=page.rect.width,page.rect.height
+    r=pdf.Rect(box[0]*w/1000,box[1]*h/1000,box[2]*w/1000,box[3]*h/1000)
+    if r.is_empty or r.width<36 or r.height<24 or r.get_area()>.85*page.rect.get_area():
+        return None
+    padded=(r+pdf.Rect(-3,-3,3,3))&page.rect
+    if any((padded&q).get_area()>.15*min(padded.get_area(),q.get_area()) for q in existing):
+        return None
+    # A candidate needs actual visual evidence. Text alone may be a paragraph.
+    visuals=[pdf.Rect(im["bbox"]) for im in page.get_image_info()]
+    visuals += [(pdf.Rect(d["rect"])+pdf.Rect(-.5,-.5,.5,.5))&page.rect
+                for d in page.get_drawings()]
+    direct=any((r&v).get_area()>0 and (r&v).get_area()>=.5*max(1,v.get_area())
+               for v in visuals)
+    if not direct:
+        # Scans often contain one full-page image. Check the proposed crop's
+        # actual pixels instead of requiring a separately embedded image.
+        full_scan=any(v.get_area()>=.75*page.rect.get_area() and v.contains(r) for v in visuals)
+        if not full_scan:
+            return None
+        probe=page.get_pixmap(clip=r,matrix=pdf.Matrix(.5,.5),colorspace=pdf.csGRAY,alpha=False)
+        samples=probe.samples
+        dark=sum(v<190 for v in samples)
+        if not samples or not .005<=dark/len(samples)<=.85:
+            return None
+    for block in page.get_text("dict",flags=pdf.TEXTFLAGS_TEXT)["blocks"]:
+        for line in block.get("lines",[]):
+            q=pdf.Rect(line["bbox"])
+            if (padded&q).get_area()>0 and not padded.contains(q):
+                return None
+    return padded
+
+
+def figure_table_png(pixels, rows):
+    """Keep source pixels untouched and append a readable two-column term table."""
+    if not valid_terms(rows):
+        raise ValueError("figure_terms")
+    if not rows:
+        return pixels.tobytes("png")
+    scale=2
+    width=max(210,pixels.width/scale)
+    image_w=min(width,pixels.width/scale)
+    image_h=pixels.height/scale
+    archive=pdf.Archive()
+    css=font_css(archive)+"""
+    body {margin:0;padding:0;font-family:AcademicSans,sans-serif;font-size:10.5pt;color:#161616}
+    td,th {padding:4pt;border:0.5pt solid #aaa;vertical-align:top}
+    th {background:#eee}
+    """
+    cells=[]
+    for row in rows:
+        cells.append('<tr><td dir="ltr">'+science_markup(row["original"])+'</td><td dir="rtl">'
+                     +science_markup(row["text"])+'</td></tr>')
+    html=('<html><body><table style="width:100%;border-collapse:collapse"><tr>'
+          '<th dir="ltr">Original</th><th dir="rtl">الترجمة</th></tr>'+''.join(cells)+'</table></body></html>')
+    story=pdf.Story(html,user_css=css,archive=archive)
+    more,filled=story.place(pdf.Rect(0,0,width-12,30000))
+    if more:
+        raise ValueError("figure_table_overflow")
+    table_h=filled[3]+8
+    with pdf.open() as doc:
+        page=doc.new_page(width=width,height=image_h+table_h+12)
+        x=(width-image_w)/2
+        page.insert_image(pdf.Rect(x,0,x+image_w,image_h),pixmap=pixels,keep_proportion=False)
+        spare,_=page.insert_htmlbox(pdf.Rect(6,image_h+4,width-6,image_h+4+table_h),
+                                    html,css=css,archive=archive,scale_low=1)
+        if spare<0:
+            raise ValueError("figure_table_overflow")
+        return page.get_pixmap(matrix=pdf.Matrix(scale,scale),alpha=False).tobytes("png")
+
+
+def legacy_figure_table_png(pixels, rows, bounds):
+    """Render cached labels using source snippets in the first table column."""
+    if len(rows)!=len(bounds) or not rows or any(not valid_text(r.get("text"),arabic=True) for r in rows):
+        raise ValueError("figure_terms")
+    scale=2
+    width=max(260,pixels.width/scale)
+    image_w=min(width,pixels.width/scale)
+    image_h=pixels.height/scale
+    archive=pdf.Archive()
+    css=font_css(archive)+"body {margin:0;font-family:AcademicSans,sans-serif;font-size:10.5pt;color:#161616}"
+    col=(width-12)/2
+    cells=[]
+    for row,box in zip(rows,bounds):
+        box=pdf.Rect(box)&pdf.Rect(0,0,pixels.width,pixels.height)
+        if box.is_empty:
+            raise ValueError("figure_terms")
+        snippet=pdf.Pixmap(pixels.colorspace,box.irect,False)
+        snippet.copy(pixels,box.irect)
+        html='<body><div dir="rtl">'+science_markup(row["text"])+'</div></body>'
+        story=pdf.Story(html,user_css=css,archive=archive)
+        more,filled=story.place(pdf.Rect(0,0,col-8,30000))
+        if more:
+            raise ValueError("figure_table_overflow")
+        sw=min(col-8,snippet.width/scale)
+        sh=sw*snippet.height/snippet.width
+        cells.append((snippet,html,sw,sh,max(sh,filled[3])+8))
+    with pdf.open() as doc:
+        page=doc.new_page(width=width,height=image_h+30+sum(c[4] for c in cells))
+        x=(width-image_w)/2
+        page.insert_image(pdf.Rect(x,0,x+image_w,image_h),pixmap=pixels,keep_proportion=False)
+        y=image_h+5
+        page.insert_text((10,y+11),"Original",fontsize=9)
+        page.insert_htmlbox(pdf.Rect(6+col,y,6+2*col,y+17),"<body dir='rtl'>الترجمة</body>",
+                            css=css,archive=archive,scale_low=1)
+        y+=19
+        for snippet,html,sw,sh,h in cells:
+            page.draw_rect(pdf.Rect(6,y,6+2*col,y+h),color=(.65,.65,.65),width=.5)
+            page.draw_line((6+col,y),(6+col,y+h),color=(.65,.65,.65),width=.5)
+            page.insert_image(pdf.Rect(10,y+4,10+sw,y+4+sh),pixmap=snippet,keep_proportion=False)
+            spare,_=page.insert_htmlbox(pdf.Rect(10+col,y+4,2+2*col,y+h-3),html,
+                                        css=css,archive=archive,scale_low=1)
+            if spare<0:
+                raise ValueError("figure_table_overflow")
+            y+=h
+        return page.get_pixmap(matrix=pdf.Matrix(scale,scale),alpha=False).tobytes("png")

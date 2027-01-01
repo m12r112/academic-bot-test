@@ -4,6 +4,147 @@ import pymupdf as pdf
 from ocr_html_chromium import render, END
 from docx import Document
 from office_intake import validate_ooxml, export_pdf
+# General academic figure contract and delivery checks. No provider is called.
+def test_academic_figure_contract():
+    import json
+    import pdf_preservation as m
+    from figure_contract import (figure_table_png, legacy_figure_table_png, identifiers_preserved, safe_missed_box,
+                                 valid_terms)
+    assert identifiers_preserved("Compare 2-Hexene, IL-6 and Eq. 3-2",
+                                 "قارن 2-Hexene و IL-6 و Eq. 3-2")
+    assert not identifiers_preserved("Compare IL-6","قارن IL-7")
+    assert not valid_terms([{"original":"Intensity","text":"الشدة □"}])
+    assert not valid_terms([{"original":"Intensity","text":"الشدة\x01"}])
+    assert m._glyph_reason("نص □") and m._glyph_reason("نص \ufffd")
+    with pdf.open() as src:
+        p=src.new_page(width=595,height=842)
+        p.insert_text((70,95),"Measurement of intensity.",fontsize=14)
+        p.draw_circle((140,230),35,color=(0,0,0),width=2)
+        p.insert_text((70,400),"The next observation.",fontsize=14)
+        box=[100,210,350,340]
+        assert safe_missed_box(p,box,[]) is not None
+        assert safe_missed_box(p,[0,110,350,340],[]) is None  # cuts a prose line
+        assert safe_missed_box(p,box,[safe_missed_box(p,box,[])]) is None
+        blocks=m._document_layout(p)[2]
+        texts={str(i):"قياس الشدة والملاحظة التالية في التجربة العلمية"
+               for i,(_,_,t) in enumerate(blocks,1) if not m._verbatim_source(t)}
+        payload={"pages":{"1":{"text":texts,"figures":{},"missed_figures":[
+            {"bbox":box,"labels":[{"original":"Intensity","text":"الشدة"}]}]}}}
+        raw=m.document_reply_html(json.dumps(payload,ensure_ascii=False),src,require_figure_manifest=True)
+        parts=m._parts(raw,1)[0]
+        assert m._check_sections(parts,src)==()
+        assert len(m._effective_figures(src,parts,m._document_figures(src))[1])==1
+        with tempfile.TemporaryDirectory() as td:
+            folder=Path(td)
+            src.save(folder/"source.pdf")
+            m.render_preserved_translation(raw,folder/"source.pdf",folder/"out.pdf",1,strict_pairs=True)
+            with pdf.open(folder/"out.pdf") as out:
+                assert any(page.get_images() for page in out)
+        broken=json.loads(json.dumps(payload))
+        broken["pages"]["1"]["missed_figures"][0]["bbox"]=[-1,0,500,500]
+        invalid=m.document_reply_html(json.dumps(broken),src,require_figure_manifest=True)
+        assert m._check_sections(m._parts(invalid,1)[0],src)
+        missing={"pages":{"1":{"text":texts,"figures":{}}}}
+        invalid=m.document_reply_html(json.dumps(missing),src,require_figure_manifest=True)
+        assert m._check_sections(m._parts(invalid,1)[0],src)
+    with pdf.open() as src:
+        p=src.new_page(width=220,height=100)
+        p.draw_line((20,20),(180,70),color=(0,0,0),width=2)
+        pix=p.get_pixmap(matrix=pdf.Matrix(2,2),alpha=False)
+        png=pdf.Pixmap(figure_table_png(pix,[{"original":"Intensity","text":"الشدة"}]))
+        assert png.width==pix.width and png.height>pix.height
+        assert png.samples[:len(pix.samples)]==pix.samples  # no arrows on source
+        old=pdf.Pixmap(legacy_figure_table_png(pix,[{"text":"الشدة"}],[pdf.Rect(20,20,90,45)]))
+        offset=(old.width-pix.width)//2
+        source_area=pdf.IRect(offset,0,offset+pix.width,pix.height)
+        cropped=pdf.Pixmap(old.colorspace,source_area,False)
+        cropped.copy(old,source_area)
+        assert cropped.samples==pix.samples and old.height>pix.height
+    with pdf.open() as scan,pdf.open() as art:
+        a=art.new_page(width=595,height=842)
+        a.draw_circle((140,230),35,color=(0,0,0),width=3)
+        p=scan.new_page(width=595,height=842)
+        p.insert_image(p.rect,pixmap=a.get_pixmap())
+        assert safe_missed_box(p,[100,210,350,340],[]) is not None
+        assert safe_missed_box(p,[600,600,800,800],[]) is None
+    with pdf.open() as src:
+        p=src.new_page(width=595,height=842)
+        frame=pdf.Rect(100,150,490,270)
+        p.draw_rect(frame,color=(0,0,0))
+        p.draw_line((295,150),(295,270),color=(0,0,0))
+        p.draw_line((100,210),(490,210),color=(0,0,0))
+        for x,y,t in ((115,185,"Quantity"),(310,185,"Unit"),(115,245,"Voltage"),(310,245,"Volt")):
+            p.insert_text((x,y),t,fontsize=12)
+        regions=m._framed_vector_regions(p)
+        assert len(regions)==1 and regions[0].contains(frame)
+        assert not any("Quantity" in t for _,_,t in m._document_layout(p)[2])
+        state=m.MixedElementState(src)
+        texts={k:"ترجمة علمية واضحة" for k in state.expected["1"]["text"]}
+        payload={"pages":{"1":{"text":texts,"figures":{"1":[]},"missed_figures":[]}}}
+        raw=m.document_reply_html(json.dumps(payload),src,require_figure_manifest=True)
+        assert m._check_sections(m._parts(raw,1)[0],src)  # live labels cannot be omitted
+        payload["pages"]["1"]["figures"]["1"]=[
+            {"original":label,"text":"مصطلح علمي"} for _,label in m._vector_label_hints(p,regions[0])]
+        raw=m.document_reply_html(json.dumps(payload,ensure_ascii=False),src,require_figure_manifest=True)
+        assert not m._check_sections(m._parts(raw,1)[0],src)
+    with pdf.open() as art,pdf.open() as src:
+        a=art.new_page(width=200,height=100)
+        a.draw_circle((100,50),30,color=(0,0,0))
+        p=src.new_page(width=595,height=842)
+        p.insert_text((70,100),"An academic observation.")
+        p.insert_image(pdf.Rect(100,180,400,330),pixmap=a.get_pixmap())
+        state=m.MixedElementState(src)
+        texts={k:"ملاحظة علمية مهمة" for k in state.expected["1"]["text"]}
+        payload={"pages":{"1":{"text":texts,"figures":{},"missed_figures":[]}}}
+        state.ingest(json.dumps(payload),require_figure_manifest=True)
+        assert state.missing()["1"]["figures"]==["1"]
+        payload["pages"]["1"]["figures"]={"1":[{"original":"Intensity","text":"الشدة"}]}
+        state.ingest(json.dumps(payload),require_figure_manifest=True)
+        assert not state.missing()
+        assert not m._check_sections(m._parts(state.html(),1)[0],src)
+
+test_academic_figure_contract()
+print("ACADEMIC_FIGURE_MANIFEST_TABLE_AND_SYMBOLS_PASS")
+
+def test_running_chrome_flow_and_sparse_gate():
+    import json
+    import pdf_preservation as m
+    with tempfile.TemporaryDirectory() as td, pdf.open() as src:
+        folder=Path(td)
+        for n in range(3):
+            p=src.new_page(width=595,height=842)
+            p.insert_text((70,40),"Course header",fontsize=12)
+            p.insert_text((70,300),f"Scientific observation number {n+1}.",fontsize=14)
+            p.insert_text((70,805),"Course footer",fontsize=12)
+        assert m._native_document_flow(src)
+        pages={}
+        for i,p in enumerate(src,1):
+            texts={str(j):"ملاحظة علمية مهمة" for j,(_,_,t) in
+                   enumerate(m._document_layout(p)[2],1) if not m._verbatim_source(t)}
+            pages[str(i)]={"text":texts,"figures":{},"missed_figures":[]}
+        raw=m.document_reply_html(json.dumps({"pages":pages},ensure_ascii=False),src,
+                                  require_figure_manifest=True)
+        src.save(folder/"source.pdf")
+        m.render_preserved_translation(raw,folder/"source.pdf",folder/"out.pdf",3,strict_pairs=True)
+        with pdf.open(folder/"out.pdf") as out:
+            assert len(out)==1
+            text=out[0].get_text()
+            assert text.count("Course header")==1 and text.count("Course footer")==1
+            assert all(f"observation number {n}" in text for n in (1,2,3))
+    with pdf.open() as src,pdf.open() as out:
+        src.new_page(width=595,height=842).insert_text((70,300),"Original content")
+        for n in range(3):
+            out.new_page(width=595,height=842).insert_text((70,40),"Sparse content")
+        try:
+            m._render_quality(out,src,set(),check_sparse=True)
+        except m.TranslationCheck as exc:
+            assert str(exc)=="pdf_sparse_or_bounds"
+        else:
+            raise AssertionError("sparse interior sheet accepted")
+
+test_running_chrome_flow_and_sparse_gate()
+print("ACADEMIC_RUNNING_CHROME_FLOW_AND_SPARSE_GATE_PASS")
+
 for path in Path(".").glob("*.py"):
     ast.parse(path.read_text(encoding="utf-8-sig"))
 with tempfile.TemporaryDirectory() as d:
@@ -165,7 +306,7 @@ with tempfile.TemporaryDirectory() as d:
         assert schema==ns["document_response_schema"](source,(2,))
         assert "maxItems" not in json.dumps(schema) and "minimum" not in json.dumps(schema)
         node=schema["properties"]["pages"]["additionalProperties"]
-        assert node["required"]==["text","figures"] and node["additionalProperties"] is False
+        assert node["required"]==["text","figures","missed_figures"] and node["additionalProperties"] is False
         assert node["properties"]["text"]["additionalProperties"]=={"type":"string"}
         assert "exact same page keys and paragraph keys" in call["input"][1]["text"]
         assert "ACADEMIC_HTML_COMPLETE" in raw
