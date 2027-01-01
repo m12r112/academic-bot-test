@@ -1,4 +1,5 @@
 import ast, os, tempfile
+print("CLOUD_SMOKE_DELIVERY_BINDINGS_V1",flush=True)
 from pathlib import Path
 import pymupdf as pdf
 from ocr_html_chromium import render, END
