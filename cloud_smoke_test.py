@@ -38,6 +38,20 @@ import csv, json, re
 bot_tree=ast.parse(Path("bot.py").read_text(encoding="utf-8"))
 funcs={n.name:n for n in bot_tree.body if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef))}
 process=funcs["process"]
+from telegram_delivery import prepare as prepare_delivery, send_saved
+from gemini_service import error_code as delivery_error_code, GeminiUnavailable as DeliveryUnavailable
+from gemini_quota import QuotaWait as DeliveryQuotaWait
+
+def bind_delivery(ns):
+    ns.update(prepare_delivery=prepare_delivery,send_saved=send_saved)
+    ns.setdefault("json",json)
+    ns.setdefault("error_code",delivery_error_code)
+    ns.setdefault("GeminiUnavailable",DeliveryUnavailable)
+    ns.setdefault("QuotaWait",DeliveryQuotaWait)
+    ns.setdefault("NEEDS_REVIEW","بانتظار مراجعة الدعم")
+    exec(compile(ast.Module(body=[funcs["delivery_failed"],funcs["save_job_failure"]],type_ignores=[]),
+                 "delivery-test-bindings","exec"),ns)
+
 assert any(isinstance(n,ast.Call) and isinstance(n.func,ast.Name) and n.func.id=="send_saved"
            and any(k.arg=="caption" and isinstance(k.value,ast.Call)
                    and isinstance(k.value.func,ast.Name) and k.value.func.id=="token_report"
@@ -550,6 +564,7 @@ with tempfile.TemporaryDirectory() as d:
         "perform_ocr":fake_fail,"persist":lambda *a:None,"nnext":lambda gen:next(gen,False),
         "transport_failure":lambda e:None,"error_code":lambda e:None,
         "token_report":lambda *a,**kw:"TOKEN_REPORT","keyboard":lambda rows,j:rows}
+    bind_delivery(ns)
     exec(compile(ast.Module(body=[funcs["process"],funcs["save_job_failure"]],type_ignores=[]),"ocr-message-smoke","exec"),ns)
     j={"id":"diagnostics","mode":"translate","pages":(14,[2,10]),"dir":d,"chat":1,
        "model_result":{"status":"completed","codes":[],"max_output_tokens":65536}}
@@ -1336,6 +1351,7 @@ with tempfile.TemporaryDirectory() as d:
                    "persist":lambda *a:None,"nnext":lambda gen:next(gen,False),
                    "perform_translation":lambda j,suffix:ns["perform_slide_translation"](j),
                    "token_report":lambda *a,**kw:"TOKEN_REPORT","keyboard":lambda rows,j:rows})
+        bind_delivery(ns)
         exec(compile(ast.Module(body=[funcs["process"]],type_ignores=[]),"slide-delivery","exec"),ns)
         job["chat"]=1
         asyncio.run(ns["process"](DeliveryBot(),job,"translate",suffix="pdf"))
@@ -1408,6 +1424,7 @@ with tempfile.TemporaryDirectory() as d:
         async def send_document(self,*args,**kwargs):sent.append(1)
     def slow(j,suffix):
         calls.append(1)
+        (j["dir"]/"translation-html.pdf").write_bytes(b"synthetic completed PDF")
         j["slide_progress"]="Google تصحح 2 سلايد فقط."
         time.sleep(.08)
         yield 17
@@ -1417,6 +1434,7 @@ with tempfile.TemporaryDirectory() as d:
         "time":time,"TelegramError":type("FakeTelegramError",(Exception,),{}),"persist":lambda *a:None,
         "nnext":lambda gen:next(gen,False),"perform_translation":slow,
         "token_report":lambda *a,**kw:"TOKEN_REPORT","keyboard":lambda rows,j:rows}
+    bind_delivery(ns)
     exec(compile(ast.Module(body=[funcs["process"]],type_ignores=[]),"slide-progress","exec"),ns)
     asyncio.run(ns["process"](DeliveryBot(),job,"translate",suffix="pdf"))
     assert calls==[1] and sent==[1] and job["stage"]=="done"
@@ -1588,6 +1606,7 @@ with tempfile.TemporaryDirectory() as d:
         "transport_failure":lambda e:None,"error_code":lambda e:None,
         "slide_owner_diagnostic":lambda e,chat:"\n"+e.slide_diagnostics[1],
         "token_report":lambda *a,**kw:"TOKEN_REPORT","keyboard":lambda rows,j:rows}
+    bind_delivery(ns)
     exec(compile(ast.Module(body=[funcs["process"]],type_ignores=[]),"slide-local-support","exec"),ns)
     job={"id":"hold","mode":"translate","slide_copy":True,"pages":(2,[]),"dir":d,"chat":1}
     asyncio.run(ns["process"](DeliveryBot(),job,"translate",suffix="pdf"))
@@ -1636,6 +1655,7 @@ for kind in ("translate","ocr"):
             "perform_translation":slow,"perform_ocr":slow,
             "token_report":lambda *a,**kw:"TOKEN_REPORT","keyboard":lambda rows,j=None:rows,
             "active":{1:job},"allowed":lambda u:True,"probe_running":False}
+        bind_delivery(ns)
         exec(compile(ast.Module(body=[funcs["process"],funcs["click"],funcs["busy_other"]],type_ignores=[]),"stop-click","exec"),ns)
         async def scenario():
             task=asyncio.create_task(ns["process"](Bot(),job,kind,suffix="pdf"))
