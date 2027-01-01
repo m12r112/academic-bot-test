@@ -2513,3 +2513,29 @@ def test_layered_figure_pagination():
 
 test_layered_figure_pagination()
 print("PDF_LAYERED_FIGURE_PAGINATION_PASS")
+
+def test_native_document_shared_sheets():
+    import json
+    import pdf_preservation as m
+    with tempfile.TemporaryDirectory() as td, pdf.open() as art, pdf.open() as source:
+        folder=Path(td)
+        for title in ("First short paragraph","Second short paragraph","Third short paragraph"):
+            page=source.new_page(width=595,height=842)
+            page.insert_text((80,100),title,fontsize=14)
+        source.new_page(width=595,height=842)  # trailing blank
+        assert m._native_document_flow(source)
+        pages={}
+        for i,page in enumerate(source,1):
+            texts={str(j):"هذه فقرة علمية قصيرة" for j,(_,_,t) in
+                   enumerate(m._document_layout(page)[2],1) if not m._verbatim_source(t)}
+            pages[str(i)]={"text":texts,"figures":{}}
+        raw=m.document_reply_html(json.dumps({"pages":pages},ensure_ascii=False),source)
+        source.save(folder/"source.pdf")
+        m.render_preserved_translation(raw,folder/"source.pdf",folder/"out.pdf",4,strict_pairs=True)
+        with pdf.open(folder/"out.pdf") as result:
+            assert len(result)==1
+            text=result[0].get_text()
+            assert all(t in text for t in ("First short paragraph","Second short paragraph","Third short paragraph"))
+
+test_native_document_shared_sheets()
+print("PDF_NATIVE_DOCUMENT_SHARED_SHEETS_PASS")

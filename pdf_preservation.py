@@ -1399,7 +1399,7 @@ _IMG=re.compile(r"<img\b[^>]*>",re.I)
 _ATTR=re.compile(r"""\b(src|data-academic-ar-labels)\s*=\s*(?:"([^"]*)"|'([^']*)')""",re.I)
 
 
-def _figure_additions(part,base,figures,*,keep_unlabeled=False):
+def _figure_additions(part,base,figures,*,keep_unlabeled=False,allow_unlabeled=False):
     """Use the original graphic once, laying Arabic on it only if safe."""
     entries={}
     def take(m):
@@ -1412,7 +1412,7 @@ def _figure_additions(part,base,figures,*,keep_unlabeled=False):
             raise PilotFailure("image_missing")
         raw=attrs.get("data-academic-ar-labels","")
         names=_label_list(raw)
-        if not names and not ((mixed_rebuilt(base.parent) or _framed_vector_regions(base)) and raw.strip()=="[]"):
+        if not names and not ((allow_unlabeled or mixed_rebuilt(base.parent) or _framed_vector_regions(base)) and raw.strip()=="[]"):
             raise PilotFailure("image_missing")
         if not names and not keep_unlabeled:
             entries[n]=None
@@ -1896,6 +1896,33 @@ def _compact_figure_flow(page,figures):
     return bool(probe.samples) and sum(v>=240 for v in probe.samples)/len(probe.samples)>=.70
 
 
+def _native_document_flow(source):
+    """Allow shared sheets only for compatible, native, single-column documents."""
+    if len(source)<2 or _running_chrome(source):
+        return False
+    size=tuple(source[0].rect)[2:]
+    if size[0]>=size[1] or mixed_rebuilt(source) or slide_layout(source):
+        return False
+    for page in source:
+        if (page.rotation or tuple(page.rect)[2:]!=size or is_reconstructed_page(page)):
+            return False
+        # Full-page raster backgrounds and filled panels need their own layout.
+        if any((pdf.Rect(d["rect"]).get_area()>.35*page.rect.get_area()
+                and d.get("fill") is not None) for d in page.get_drawings()):
+            return False
+        if any(pdf.Rect(im["bbox"]).get_area()>.80*page.rect.get_area()
+               for im in page.get_image_info()):
+            return False
+        bands=_document_layout(page)[1]
+        prose=[r for r,t in bands if not _verbatim_source(t)]
+        for n,a in enumerate(prose):
+            for b in prose[n+1:]:
+                if (min(a.y1,b.y1)-max(a.y0,b.y0)>.6*min(a.height,b.height)
+                        and (a.x1+12<b.x0 or b.x1+12<a.x0)):
+                    return False
+    return True
+
+
 def _detached_source_art(page,bands,figures):
     """Recover standalone original visuals that were not indexed for labels.
     Do not guess over prose or reconstruct chemical bonds from text."""
@@ -1943,12 +1970,13 @@ def _detached_source_art(page,bands,figures):
 def _paired_continuation(out,source,base,part,archive,prepare,figures,flow=None,carry_out=None):
     """Keep English and Arabic together even if the source cannot be reflowed."""
     _,bands,_=_document_layout(base)
-    if not bands:
+    if not bands and flow is None:
         return False
     typography=style_runs(base,bands)
     vector_regions={tuple(r) for r in _framed_vector_regions(base)}
     ordered_art=bool(figures or mixed_rebuilt(base.parent) or vector_regions)
-    part,art=_figure_additions(_canonical_articles(part),base,figures,keep_unlabeled=ordered_art)
+    part,art=_figure_additions(_canonical_articles(part),base,figures,keep_unlabeled=ordered_art,
+                               allow_unlabeled=flow is not None and not bands)
     present={tuple(r) for r,_,_,_ in art}
     for r in [*figures,*_detached_source_art(base,bands,figures)]:
         if tuple(r) not in present:
@@ -1958,7 +1986,7 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures,flow=None,
             art.append((r,pixels.tobytes("png"),(),False))
     ordered_art=ordered_art or bool(art)
     matches=list(_PAIR_RE.finditer(part))
-    if not matches or _text(_PAIR_RE.sub("",part)):
+    if (bands and not matches) or _text(_PAIR_RE.sub("",part)):
         raise PilotFailure("content_missing")
     w=max(340,base.rect.width)
     height=max(480,base.rect.height)
@@ -1978,7 +2006,7 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures,flow=None,
     # Retain running source header on the first continuation page.
     chrome=_running_chrome(source)
     header_bottom=0
-    first_content=min(r.y0 for r,_ in bands)
+    first_content=min((r.y0 for r,_ in bands),default=base.rect.height)
     for block in base.get_text("dict",flags=pdf.TEXTFLAGS_TEXT)["blocks"]:
         for line in block.get("lines",[]):
             r=pdf.Rect(line["bbox"])
@@ -2246,30 +2274,36 @@ def render_preserved_translation(raw,source_path,destination,count,*,original_pa
                 raise TranslationCheck("content_missing",bad)
         cover,_=slide_originals(original)
         figures=_document_figures(source)
+        native_flow=bool(strict_pairs and (original_path is None or original_path==source_path)
+                         and _native_document_flow(source))
         flow={}
         protected_blank=set()
         for i,part in enumerate(parts,1):
             base=original[i-1]
             if i<count and _blank_sheet(base) and any(not _blank_sheet(original[k]) for k in range(i,count)):
                 protected_blank.add(len(output))
-            compact=bool(strict_pairs and (_plain_badge_flow(source[i-1],figures.get(i,()))
-                         or _compact_figure_flow(source[i-1],figures.get(i,()))))
+            compact=bool(native_flow or (strict_pairs and (_plain_badge_flow(source[i-1],figures.get(i,()))
+                         or _compact_figure_flow(source[i-1],figures.get(i,())))))
             if not compact:
                 flow.clear()
             if (cover and i==1) or (strict_pairs and _closing(original,base)):
                 output.insert_pdf(original,from_page=i-1,to_page=i-1)
+                flow.clear()
                 continue
-            if strict_pairs and not _document_blocks(source[i-1]):
+            if native_flow and _blank_sheet(base) and i==count:
+                continue
+            if strict_pairs and not native_flow and not _document_blocks(source[i-1]):
                 arabic_found=_render_figure_only(output,original,base,source[i-1],part,archive,figures.get(i,())) or arabic_found
                 continue
-            if not _text(part) and "<img" not in part.lower():
+            if not _text(part) and "<img" not in part.lower() and not (native_flow and figures.get(i)):
                 # Graphics-only pages may be carried through unchanged,
                 # but a page with prose cannot be silently skipped.
                 if sum(c.isalpha() for c in source[i-1].get_text())>=12:
                     raise PilotFailure("content_missing")
                 output.insert_pdf(original,from_page=i-1,to_page=i-1)
+                flow.clear()
                 continue
-            if (original_path is None or original_path==source_path) and (
+            if not native_flow and (original_path is None or original_path==source_path) and (
                     not compact or (not flow and not _native_badges(base))):
                 before=len(output)
                 try:

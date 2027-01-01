@@ -399,7 +399,7 @@ def _numbered_figure_key(panel,pixels,unresolved,occupied,archive,css_font,*,mar
     empty space; the crop in the key identifies even an overcrowded anchor."""
     from arabic_style import science_markup
     w,h=pixels.width,pixels.height
-    size=max(16,min(24,w*.024))
+    size=max(20,min(30,w*.032))
     side=max(20,size+5)
     gutter=12
     key_w=max(w,360)
@@ -409,8 +409,10 @@ def _numbered_figure_key(panel,pixels,unresolved,occupied,archive,css_font,*,mar
         html='<div dir="rtl">'+science_markup(t)+"</div>"
         # Reproduce the source label snippet, not the entire figure.
         crop=panel[0].get_pixmap(clip=r,alpha=False)
-        crop_w=min(key_w*.38,max(42,crop.width))
-        crop_h=min(100,crop_w*crop.height/max(1,crop.width))
+        # Keep the source snippet and its translation readable in the same
+        # row, including when the original label occupies only a few pixels.
+        crop_w=min(key_w*.40,max(100,crop.width*1.5))
+        crop_h=min(90,crop_w*crop.height/max(1,crop.width))
         more,filled=pdf.Story(html,user_css=css,archive=archive).place(pdf.Rect(0,0,key_w-crop_w-60,2000))
         if more:
             raise ValueError("figure key label cannot fit")
