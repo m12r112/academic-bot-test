@@ -2172,7 +2172,7 @@ def _paired_continuation(out,source,base,part,archive,prepare,figures,flow=None,
     y=24
     first_page=True
     badges=_native_badges(base) if flow is not None else []
-    bounds=_source_body_bounds(base,bands) if flow is not None else None
+    bounds=_source_body_bounds(base,bands) if flow is not None or carry_out is not None else None
     arabic_left,arabic_right=bounds or (flow or {}).get("margins",(24,w-24))
     arabic_width=arabic_right-arabic_left
     # Only carry a physical continuation sheet across compatible ordinary
@@ -2452,17 +2452,40 @@ def _render_quality(output,source,protected_blank,*,check_sparse=False,check_bou
         output.delete_page(i)
     if check_sparse or check_bounds:
         from collections import Counter
-        bad=[]
+        bad_bounds=[]
+        bad_sparse=[]
         original_marks=Counter(c for p in source for c in p.get_text() if c in "□\ufffd")
         marks=Counter(c for p in output for c in p.get_text() if c in "□\ufffd")
         if marks-original_marks:
             raise TranslationCheck("pdf_glyph_missing",tuple(range(1,len(output)+1)))
+        original_overflow=Counter()
+        if check_bounds:
+            for source_page in source:
+                for block in source_page.get_text("dict",flags=pdf.TEXTFLAGS_TEXT)["blocks"]:
+                    for line in block.get("lines",[]):
+                        r=pdf.Rect(line["bbox"])
+                        text="".join(span["text"] for span in line["spans"]).strip()
+                        if text and r.x0 < -2:
+                            original_overflow[(text,"left")]+=1
+                        if text and r.x1 > source_page.rect.width+2:
+                            original_overflow[(text,"right")]+=1
         for i,page in enumerate(output):
-            for block in page.get_text("dict",flags=pdf.TEXTFLAGS_TEXT)["blocks"]:
-                for line in block.get("lines",[]):
-                    r=pdf.Rect(line["bbox"])
-                    if r.x0 < -2 or r.x1 > page.rect.width+2:
-                        bad.append(i+1)
+            if check_bounds:
+                for block in page.get_text("dict",flags=pdf.TEXTFLAGS_TEXT)["blocks"]:
+                    for line in block.get("lines",[]):
+                        r=pdf.Rect(line["bbox"])
+                        text="".join(span["text"] for span in line["spans"]).strip()
+                        sides=[]
+                        if r.x0 < -2:
+                            sides.append("left")
+                        if r.x1 > page.rect.width+2:
+                            sides.append("right")
+                        for side in sides:
+                            key=(text,side)
+                            if text and original_overflow[key]:
+                                original_overflow[key]-=1
+                            else:
+                                bad_bounds.append(i+1)
             if check_sparse and 0<i<len(output)-1:
                 body=(pdf.Rect(0,chrome_layout[0],page.rect.width,page.rect.height-chrome_layout[1])
                       if chrome_layout else page.rect)
@@ -2471,9 +2494,11 @@ def _render_quality(output,source,protected_blank,*,check_sparse=False,check_bou
                 ys=[n//pix.width for n in range(pix.width*pix.height)
                     if min(data[3*n:3*n+3])<190]
                 if not ys or max(ys)-min(ys)<.16*pix.height:
-                    bad.append(i+1)
-        if bad:
-            raise TranslationCheck("pdf_sparse_or_bounds",tuple(sorted(set(bad))))
+                    bad_sparse.append(i+1)
+        if bad_bounds:
+            raise TranslationCheck("pdf_bounds",tuple(sorted(set(bad_bounds))))
+        if bad_sparse:
+            raise TranslationCheck("pdf_sparse",tuple(sorted(set(bad_sparse))))
 
 
 def render_preserved_translation(raw,source_path,destination,count,*,original_path=None,strict_pairs=False):

@@ -1,4 +1,4 @@
-import ast, os, tempfile
+import ast, os, re, tempfile
 from pathlib import Path
 import pymupdf as pdf
 from ocr_html_chromium import render, END
@@ -12,7 +12,11 @@ def test_academic_figure_contract():
                                  valid_terms)
     assert identifiers_preserved("Compare 2-Hexene, IL-6 and Eq. 3-2",
                                  "قارن 2-Hexene و IL-6 و Eq. 3-2")
+    assert identifiers_preserved("2-Hexene and 2,3-Dimethylbutane",
+                                 "2-هكسين و 2,3-ثنائي ميثيل بيوتان")
+    assert valid_terms([{"original":"2-Hexene","text":"2-هكسين"}])
     assert not identifiers_preserved("Compare IL-6","قارن IL-7")
+    assert not identifiers_preserved("Eq. 3-2","المعادلة ٣-٢")
     assert not valid_terms([{"original":"Intensity","text":"الشدة □"}])
     assert not valid_terms([{"original":"Intensity","text":"الشدة\x01"}])
     assert m._glyph_reason("نص □") and m._glyph_reason("نص \ufffd")
@@ -44,6 +48,17 @@ def test_academic_figure_contract():
         broken["pages"]["1"]["missed_figures"][0]["bbox"]=[-1,0,500,500]
         invalid=m.document_reply_html(json.dumps(broken),src,require_figure_manifest=True)
         assert m._check_sections(m._parts(invalid,1)[0],src)
+    with pdf.open() as src:
+        p=src.new_page(width=595,height=842)
+        p.insert_text((85,110),"Nearby source line",fontsize=12)
+        q=pdf.Rect(p.get_text("dict")["blocks"][0]["lines"][0]["bbox"])
+        candidate=pdf.Rect(75,q.y1+2,185,q.y1+75)
+        p.draw_circle(candidate.tl+pdf.Point(candidate.width/2,candidate.height/2),28,color=(0,0,0),width=2)
+        box=[round(candidate.x0*1000/p.rect.width),round(candidate.y0*1000/p.rect.height),
+             round(candidate.x1*1000/p.rect.width),round(candidate.y1*1000/p.rect.height)]
+        accepted=safe_missed_box(p,box,[])
+        assert accepted is not None and (accepted&q).get_area()==0
+        assert accepted.y0>q.y1  # trim the safety padding to preserve the adjacent line
         missing={"pages":{"1":{"text":texts,"figures":{}}}}
         invalid=m.document_reply_html(json.dumps(missing),src,require_figure_manifest=True)
         assert m._check_sections(m._parts(invalid,1)[0],src)
@@ -138,9 +153,42 @@ def test_running_chrome_flow_and_sparse_gate():
         try:
             m._render_quality(out,src,set(),check_sparse=True)
         except m.TranslationCheck as exc:
-            assert str(exc)=="pdf_sparse_or_bounds"
+            assert str(exc)=="pdf_sparse"
         else:
             raise AssertionError("sparse interior sheet accepted")
+    with pdf.open() as src,pdf.open() as out:
+        src.new_page(width=595,height=842).insert_text((580,120),"Original overflow",fontsize=12)
+        out.new_page(width=595,height=842).insert_text((580,120),"Original overflow",fontsize=12)
+        m._render_quality(out,src,set(),check_bounds=True)  # existing source overflow is preserved
+    with pdf.open() as src,pdf.open() as out:
+        src.new_page(width=595,height=842).insert_text((70,120),"In bounds source",fontsize=12)
+        out.new_page(width=595,height=842).insert_text((-18,120),"New overflow text",fontsize=12)
+        try:
+            m._render_quality(out,src,set(),check_bounds=True)
+        except m.TranslationCheck as exc:
+            assert str(exc)=="pdf_bounds"
+        else:
+            raise AssertionError("new text outside page bounds accepted")
+
+    with tempfile.TemporaryDirectory() as td, pdf.open() as src:
+        folder=Path(td)
+        p=src.new_page(width=595,height=842)
+        p.insert_text((72,300),"A long English paragraph establishes the shared content margin.",fontsize=13)
+        p.insert_text((72,470),"A second long paragraph confirms both horizontal source boundaries.",fontsize=13)
+        bounds=m._source_body_bounds(p,m._document_layout(p)[1])
+        assert bounds is not None
+        blocks=m._document_layout(p)[2]
+        translated={str(j):"توضح هذه الفقرة العربية حدود العمود نفسه وتحافظ على الهوامش."
+                    for j,(_,_,text) in enumerate(blocks,1) if not m._verbatim_source(text)}
+        payload={"pages":{"1":{"text":translated,"figures":{},"missed_figures":[]}}}
+        raw=m.document_reply_html(json.dumps(payload,ensure_ascii=False),src,require_figure_manifest=True)
+        src.save(folder/"margins-source.pdf")
+        m.render_preserved_translation(raw,folder/"margins-source.pdf",folder/"margins-out.pdf",1,strict_pairs=True)
+        with pdf.open(folder/"margins-out.pdf") as out:
+            arabic=[pdf.Rect(line["bbox"]) for block in out[0].get_text("dict")["blocks"]
+                    for line in block.get("lines",[])
+                    if any(m.ARABIC.search(m.normalize("NFKC",span["text"])) for span in line["spans"])]
+            assert arabic and all(r.x0>=bounds[0]-2 and r.x1<=bounds[1]+2 for r in arabic)
 
 test_running_chrome_flow_and_sparse_gate()
 print("ACADEMIC_RUNNING_CHROME_FLOW_AND_SPARSE_GATE_PASS")

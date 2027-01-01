@@ -9,14 +9,25 @@ import pymupdf as pdf
 from arabic_style import font_css, science_markup, unsupported_glyphs
 
 _IDENTIFIER = re.compile(
-    r"(?<![\w])(?:\d+(?:,\d+)*-[A-Za-z][A-Za-z0-9]*|"
-    r"[A-Za-z][A-Za-z0-9]*-\d+(?:-\d+)*|"
-    r"(?:Eq|Fig|Table|Sec)\.\s*\d+(?:[-.]\d+)*)(?![\w])")
+    r"(?<![\w])(?:(?P<locant>\d+(?:,\d+)*-)[A-Za-z][A-Za-z0-9]*|"
+    r"(?P<code>[A-Za-z][A-Za-z0-9]*-\d+(?:-\d+)*)|"
+    r"(?P<reference>(?:Eq|Fig|Table|Sec)\.\s*\d+(?:[-.]\d+)*))(?![\w])")
 
 
 def identifiers_preserved(original, translated):
-    """Keep scientific names, identifiers and numbered references verbatim."""
-    return all(token in translated for token in _IDENTIFIER.findall(original))
+    """Preserve locant numbers while allowing Arabic chemical name stems."""
+    for match in _IDENTIFIER.finditer(original):
+        token=match.group(0)
+        if match.group("locant"):
+            prefix=match.group("locant")
+            if token in translated:
+                continue
+            if re.search(r"(?<![\w])"+re.escape(prefix)+r"(?=[\u0621-\u064a])",translated):
+                continue
+            return False
+        elif token not in translated:
+            return False
+    return True
 
 
 def valid_text(text, *, arabic=False):
@@ -42,7 +53,20 @@ def safe_missed_box(page, box, existing):
     r=pdf.Rect(box[0]*w/1000,box[1]*h/1000,box[2]*w/1000,box[3]*h/1000)
     if r.is_empty or r.width<36 or r.height<24 or r.get_area()>.85*page.rect.get_area():
         return None
-    padded=(r+pdf.Rect(-3,-3,3,3))&page.rect
+    text_lines=[pdf.Rect(line["bbox"])
+                for block in page.get_text("dict",flags=pdf.TEXTFLAGS_TEXT)["blocks"]
+                for line in block.get("lines",[])]
+    pad=3.0
+    for q in text_lines:
+        if (r&q).get_area()>0:
+            return None
+        dx=max(q.x0-r.x1,r.x0-q.x1,0)
+        dy=max(q.y0-r.y1,r.y0-q.y1,0)
+        if dx or dy:
+            pad=min(pad,max(0.0,(max(dx,dy)-.5)/2))
+        else:
+            pad=0.0
+    padded=(r+pdf.Rect(-pad,-pad,pad,pad))&page.rect
     if any((padded&q).get_area()>.15*min(padded.get_area(),q.get_area()) for q in existing):
         return None
     # A candidate needs actual visual evidence. Text alone may be a paragraph.
@@ -62,11 +86,6 @@ def safe_missed_box(page, box, existing):
         dark=sum(v<190 for v in samples)
         if not samples or not .005<=dark/len(samples)<=.85:
             return None
-    for block in page.get_text("dict",flags=pdf.TEXTFLAGS_TEXT)["blocks"]:
-        for line in block.get("lines",[]):
-            q=pdf.Rect(line["bbox"])
-            if (padded&q).get_area()>0 and not padded.contains(q):
-                return None
     return padded
 
 
