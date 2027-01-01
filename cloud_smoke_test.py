@@ -38,9 +38,15 @@ import csv, json, re
 bot_tree=ast.parse(Path("bot.py").read_text(encoding="utf-8"))
 funcs={n.name:n for n in bot_tree.body if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef))}
 process=funcs["process"]
-assert any(isinstance(k,ast.keyword) and k.arg=="caption"
-           and isinstance(k.value,ast.Call) and isinstance(k.value.func,ast.Name)
-           and k.value.func.id=="token_report" for k in ast.walk(process))
+assert any(isinstance(n,ast.Call) and isinstance(n.func,ast.Name) and n.func.id=="send_saved"
+           and any(k.arg=="caption" and isinstance(k.value,ast.Call)
+                   and isinstance(k.value.func,ast.Name) and k.value.func.id=="token_report"
+                   for k in n.keywords) for n in ast.walk(process))
+delivery_tree=ast.parse(Path("telegram_delivery.py").read_text(encoding="utf-8"))
+send_saved_fn=next(n for n in delivery_tree.body if isinstance(n,ast.AsyncFunctionDef) and n.name=="send_saved")
+assert any(isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute) and n.func.attr=="send_document"
+           and any(k.arg=="caption" and isinstance(k.value,ast.Name) and k.value.id=="caption" for k in n.keywords)
+           and any(k.arg=="write_timeout" for k in n.keywords) for n in ast.walk(send_saved_fn))
 assert any(isinstance(n,ast.Call) and isinstance(n.func,ast.Name) and n.func.id=="token_report"
            and any(k.arg=="interrupted" and isinstance(k.value,ast.Constant) and k.value.value is True
                    for k in n.keywords) for n in ast.walk(process))
