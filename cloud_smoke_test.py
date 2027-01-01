@@ -2,6 +2,7 @@ import ast, os, re, tempfile
 from pathlib import Path
 import pymupdf as pdf
 from pdf_preservation import _document_blocks, _immutable
+from documents import add_search_layer, scan_pages
 from ocr_html_chromium import render, END
 from docx import Document
 from office_intake import validate_ooxml, export_pdf
@@ -270,6 +271,34 @@ with tempfile.TemporaryDirectory() as d:
     assert len(list(d.glob("translation-elements-repair-*.json")))==3
     assert (d/"translation-html.pdf").is_file() and not (d/"translation-elements.json").exists()
 print("A4_REPAIR_RETAINS_34_OF_36_PAGES_PASS")
+
+# A previously reconstructed diagram page can still have a large image and sparse
+# text. Honor either explicit OCR marker instead of scheduling OCR again.
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    rebuilt=d/"rebuilt.pdf"
+    processed=d/"processed.pdf"
+    legacy_ocr=d/"legacy-ocr.pdf"
+    unmarked=d/"unmarked.pdf"
+    for path in (rebuilt,processed,legacy_ocr,unmarked):
+        with pdf.open() as doc:
+            page=doc.new_page(width=200,height=200)
+            pix=pdf.Pixmap(pdf.csRGB,pdf.IRect(0,0,100,100),False)
+            pix.clear_with(0xFFFFFF)
+            page.insert_image(page.rect,pixmap=pix)
+            page.insert_text((20,40),"COOH",fontsize=10)
+            if path==rebuilt:
+                doc.set_metadata({"keywords":"academic-ocr-rebuilt:1"})
+            elif path==processed:
+                doc.set_metadata({"keywords":"academic-ocr-processed:1"})
+            elif path==legacy_ocr:
+                add_search_layer(page,[{"text":"COOH","box":[100,100,400,300]}])
+            doc.save(path)
+    assert scan_pages(rebuilt)==(1,[])
+    assert scan_pages(processed)==(1,[])
+    assert scan_pages(legacy_ocr)==(1,[])
+    assert scan_pages(unmarked)==(1,[0])
+print("OCR_REBUILT_PAGE_NOT_RESCHEDULED_PASS")
 
 process=funcs["process"]
 assert any(isinstance(k,ast.keyword) and k.arg=="caption"
@@ -2016,7 +2045,6 @@ print("NATIVE_WIDE_HEADING_FLOW_AND_COLUMN_BOUNDS_PASS")
 
 
 # Intake regression: no local page ceiling; still reject corrupt or encrypted PDFs.
-from documents import scan_pages
 with tempfile.TemporaryDirectory() as d:
     d=Path(d)
     for count in (1,20,21,36,101):

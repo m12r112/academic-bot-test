@@ -43,6 +43,18 @@ def is_reconstructed_page(page):
     return bool(words.startswith(prefix) and str(page.number+1) in words[len(prefix):].split(","))
 
 
+def is_ocr_processed_page(page):
+    """Recognize page IDs explicitly completed by either OCR output path."""
+    doc=page.parent
+    words=((doc.metadata or {}).get("keywords") or "") if doc else ""
+    page_id=str(page.number+1)
+    for prefix in ("academic-ocr-rebuilt:","academic-ocr-processed:"):
+        for match in re.finditer(r"(?:^|\s)"+re.escape(prefix)+r"([0-9,]+)",words):
+            if page_id in match.group(1).split(","):
+                return True
+    return False
+
+
 def is_slide_pdf(path):
     with pdf.open(path) as doc:
         return slide_layout(doc)
@@ -70,11 +82,21 @@ def scan_pages(path):
         scanned = []
         artwork = repeated_slide_art(doc) if slide_layout(doc) else {}
         for i, page in enumerate(doc):
+            # A page carrying our explicit reconstruction marker has already
+            # passed through OCR, even when its diagram-heavy layout contains
+            # little extractable prose and a large page image.
+            if is_ocr_processed_page(page):
+                continue
             text=page.get_text()
             letters = sum(c.isalnum() for c in text)
             if i in artwork and sum(c.isalpha() for c in text)>=10:
                 continue
             largest_image = max((pdf.Rect(info["bbox"]).get_area() for info in page.get_image_info()), default=0)
+            hidden_ocr_letters=sum(
+                sum(chr(char[0]).isalnum() for char in span.get("chars",()))
+                for span in page.get_texttrace() if span.get("opacity",1)<=.01)
+            if hidden_ocr_letters>=3:
+                continue
             if (letters == 0 and largest_image > 0) or (letters < 60 and largest_image > page.rect.get_area() * .45):
                 scanned.append(i)
         return len(doc), scanned

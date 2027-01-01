@@ -750,6 +750,10 @@ def perform_ocr(j, pages):
                     staged.write_text(json.dumps(payload,ensure_ascii=False),encoding="utf-8")
                     staged.replace(cache)
                     yield i+1
+                metadata=clean.metadata or {}
+                previous=(metadata.get("keywords") or "").strip()
+                marker="academic-ocr-processed:"+",".join(str(i+1) for i in sorted(caches))
+                clean.set_metadata({**metadata,"keywords":" ".join(x for x in (previous,marker) if x)})
                 review.save(temp,garbage=4,deflate=True)
                 clean.save(temp_processed,garbage=4,deflate=True,deflate_images=True,deflate_fonts=True,use_objstms=1)
         temp_processed.replace(processed)
