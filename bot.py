@@ -1460,8 +1460,8 @@ async def process(bot, j, kind, suffix=None, single=None):
         j["failure_phase"]="telegram_delivery"
         if slide_job:j["slide_progress"]="اكتمل فحص السلايدات، جاري إرسال PDF."
         await update_progress()
-        delivery=asyncio.create_task(send_saved(bot,j["chat"],j["dir"],token_report(j),
-            keyboard(rows+[[("الدعم لهذا الطلب","help")]],j)))
+        delivery=asyncio.create_task(send_saved(bot,j["chat"],j["dir"],caption=token_report(j),
+            markup=keyboard(rows+[[("الدعم لهذا الطلب","help")]],j)))
         while not (await asyncio.wait({delivery},timeout=2))[0]:
             await update_progress()
         delivery.result()
