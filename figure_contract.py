@@ -12,17 +12,22 @@ _IDENTIFIER = re.compile(
     r"(?<![\w])(?:(?P<locant>\d+(?:,\d+)*-)[A-Za-z][A-Za-z0-9]*|"
     r"(?P<code>[A-Za-z][A-Za-z0-9]*-\d+(?:-\d+)*)|"
     r"(?P<reference>(?:Eq|Fig|Table|Sec)\.\s*\d+(?:[-.]\d+)*))(?![\w])")
+_DIGIT_TRANSLATION=str.maketrans(
+    "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+_DASH_TRANSLATION=str.maketrans({ord(c):"-" for c in "‐‑‒–—−﹣－"})
 
 
 def identifiers_preserved(original, translated):
-    """Preserve locant numbers while allowing Arabic chemical name stems."""
+    """Preserve locants across Arabic numeral and dash typography variants."""
+    normalized=translated.translate(_DIGIT_TRANSLATION).translate(_DASH_TRANSLATION).replace("،",",")
     for match in _IDENTIFIER.finditer(original):
         token=match.group(0)
         if match.group("locant"):
-            prefix=match.group("locant")
             if token in translated:
                 continue
-            if re.search(r"(?<![\w])"+re.escape(prefix)+r"(?=[\u0621-\u064a])",translated):
+            numbers=match.group("locant")[:-1].split(",")
+            prefix=r"\s*,\s*".join(map(re.escape,numbers))+r"\s*-\s*(?=[\u0621-\u064a])"
+            if re.search(r"(?<![\w])"+prefix,normalized):
                 continue
             return False
         elif token not in translated:

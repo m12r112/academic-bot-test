@@ -17,6 +17,10 @@ def test_academic_figure_contract():
     assert identifiers_preserved("2-Hexene and 2,3-Dimethylbutane",
                                  "2-هكسين و 2,3-ثنائي ميثيل بيوتان")
     assert valid_terms([{"original":"2-Hexene","text":"2-هكسين"}])
+    assert identifiers_preserved("2-Hexene and 2,3-Dimethylbutane",
+                                 "٢‑هكسين و ۲،۳ - ثنائي ميثيل بيوتان")
+    assert identifiers_preserved("2-Hexene","2 - هكسين")
+    assert not identifiers_preserved("2-Hexene","3-هكسين")
     assert not identifiers_preserved("Compare IL-6","قارن IL-7")
     assert not identifiers_preserved("Eq. 3-2","المعادلة ٣-٢")
     assert not valid_terms([{"original":"Intensity","text":"الشدة □"}])
