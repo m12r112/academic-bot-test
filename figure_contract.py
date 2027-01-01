@@ -19,18 +19,19 @@ _DASH_TRANSLATION=str.maketrans({ord(c):"-" for c in "‐‑‒–—−﹣－"}
 
 def identifiers_preserved(original, translated):
     """Preserve locants across Arabic numeral and dash typography variants."""
-    normalized=translated.translate(_DIGIT_TRANSLATION).translate(_DASH_TRANSLATION).replace("،",",")
+    normalized="".join(c for c in translated if category(c)!="Cf")
+    normalized=normalized.translate(_DIGIT_TRANSLATION).translate(_DASH_TRANSLATION).replace("،",",")
     for match in _IDENTIFIER.finditer(original):
         token=match.group(0)
         if match.group("locant"):
-            if token in translated:
+            if token in normalized:
                 continue
             numbers=match.group("locant")[:-1].split(",")
             prefix=r"\s*,\s*".join(map(re.escape,numbers))+r"\s*-\s*(?=[\u0621-\u064a])"
             if re.search(r"(?<![\w])"+prefix,normalized):
                 continue
             return False
-        elif token not in translated:
+        elif token not in normalized:
             return False
     return True
 
