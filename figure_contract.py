@@ -16,6 +16,14 @@ _DIGIT_TRANSLATION=str.maketrans(
     "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 _DASH_TRANSLATION=str.maketrans({ord(c):"-" for c in "‐‑‒–—−﹣－"})
 _QUANTITY=re.compile(r"\d+-(?:dimensional|membered|fold|step|stage|phase|part|way|year|day|hour)s?",re.I)
+_STEREO={"cis":r"(?:سيس|مقرون)","trans":r"(?:ترانس|مفروق)"}
+
+
+def _arabic_stereo(token,text):
+    word,_,number=token.partition("-")
+    stem=_STEREO.get(word.lower())
+    return bool(stem and number.isdigit() and re.search(
+        stem+r"\s*-\s*"+number+r"(?![0-9])|(?<![0-9])"+number+r"\s*-\s*"+stem,text))
 
 
 def identifiers_preserved(original, translated):
@@ -40,7 +48,7 @@ def missing_identifiers(original, translated):
             if re.search(r"(?<![0-9A-Za-z_])"+prefix,normalized):
                 continue
             missing.append(token)
-        elif token not in normalized:
+        elif token not in normalized and not _arabic_stereo(token,normalized):
             missing.append(token)
     return missing
 
@@ -64,6 +72,34 @@ def valid_terms(rows):
         isinstance(r,dict) and valid_text(r.get("original"))
         and valid_text(r.get("text"),arabic=not _kept_symbol(r.get("original"),r.get("text")))
         and identifiers_preserved(r["original"],r["text"]) for r in rows))
+
+
+def term_rejection(rows,source_labels=()):
+    """Explain the first invalid figure pair or omitted native source label."""
+    if not isinstance(rows,list):
+        return "not_a_list"
+    if len(rows)>40:
+        return f"too_many_rows={len(rows)}"
+    for n,row in enumerate(rows,1):
+        if valid_terms([row]):
+            continue
+        if not isinstance(row,dict):
+            return f"row{n}:not_an_object"
+        original,text=row.get("original"),row.get("text")
+        if not valid_text(original):
+            why="bad_original"
+        elif not valid_text(text,arabic=not _kept_symbol(original,text)):
+            why="bad_arabic_text"
+        else:
+            why="missing_identifier="+",".join(missing_identifiers(original,text)[:4])
+        return f"row{n}:{why}:{str(original)[:40]!r}"
+    normalized=[" ".join(row["original"].casefold().split()) for row in rows
+                if isinstance(row,dict) and isinstance(row.get("original"),str)]
+    for label in source_labels:
+        expected=" ".join(label.casefold().split())
+        if expected and not any(expected in original for original in normalized):
+            return f"source_label_missing:{label[:40]!r}"
+    return "native_label_missing"
 
 
 def safe_missed_box(page, box, existing):

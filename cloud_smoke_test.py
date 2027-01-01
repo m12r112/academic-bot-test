@@ -11,7 +11,7 @@ def test_academic_figure_contract():
     import json
     import pdf_preservation as m
     from figure_contract import (figure_table_png, legacy_figure_table_png, identifiers_preserved, safe_missed_box,
-                                 missing_identifiers, valid_terms)
+                                 missing_identifiers, term_rejection, valid_terms)
     assert identifiers_preserved("Compare 2-Hexene, IL-6 and Eq. 3-2",
                                  "قارن 2-Hexene و IL-6 و Eq. 3-2")
     assert identifiers_preserved("2-Hexene and 2,3-Dimethylbutane",
@@ -34,12 +34,26 @@ def test_academic_figure_contract():
     assert not valid_terms([{"original":"Intensity","text":"الشدة\x01"}])
     assert valid_terms([{"original":"DNA","text":"DNA"}])
     assert not valid_terms([{"original":"Nucleus","text":"Nucleus"}])
+    assert identifiers_preserved("a 3-dimensional model","نموذج ثلاثي الأبعاد")
+    assert identifiers_preserved("a 5-membered ring and a 2-fold increase","حلقة خماسية وزيادة بمقدار الضعف")
+    assert identifiers_preserved("2-butanol","و2-بيوتانول")
+    assert not identifiers_preserved("2-butanol","بيوتانول")
+    assert identifiers_preserved("cis-2 and trans-2","سيس-2 و ترانس-2")
+    assert not identifiers_preserved("cis-2","ترانس-2")
+    assert not identifiers_preserved("IL-6","إنترلوكين-6")
+    assert missing_identifiers("IL-6 level","المستوى")==["IL-6"]
+    assert term_rejection([{"original":"Water","text":"Water"}]).startswith("row1:bad_arabic_text")
+    assert term_rejection([{"original":"Water","text":"الماء"}],["DNA"])=="source_label_missing:'DNA'"
     assert m._glyph_reason("نص □") and m._glyph_reason("نص \ufffd")
     with pdf.open() as src:
         p=src.new_page(width=595,height=842)
         p.insert_text((70,95),"Measurement of intensity.",fontsize=14)
         p.draw_circle((140,230),35,color=(0,0,0),width=2)
         p.insert_text((70,400),"The next observation.",fontsize=14)
+        assert identifiers_preserved("1-Industrial uses",m._preserve_locant("1-Industrial uses","الاستخدامات الصناعية"))
+        repair_prompt=m.document_translation_prompt(src,(1,),{"1":{"text":["1"]}},
+                                                    {"1":{"text":{"1":"scientific_identifier_missing:IL-6"}}})
+        assert "scientific_identifier_missing:IL-6" in repair_prompt
         box=[100,210,350,340]
         assert safe_missed_box(p,box,[]) is not None
         assert safe_missed_box(p,[0,110,350,340],[]) is None  # cuts a prose line
@@ -255,10 +269,14 @@ with tempfile.TemporaryDirectory() as d:
     (d/"prepared.pdf").write_bytes(source.read_bytes())
     job={"id":"scope36","mode":"translate","pages":(36,[0,1,2]),"dir":d,"file":source}
     calls=[]
+    repair_reasons=[]
     missing=(3,5,8,9,13)
     def mock_request(j, contents, mode, count, **kwargs):
         scope=kwargs.get("repair_pages")
         calls.append(scope)
+        if scope is not None:
+            assert isinstance(kwargs.get("repair_reasons"),dict) and kwargs["repair_reasons"]
+            repair_reasons.append(kwargs["repair_reasons"])
         rejected=missing if scope is None else (9,13) if len(calls)<=3 else ()
         with pdf.open(stream=contents,filetype="pdf") as doc:
             payload={"pages":{str(i):{"text":{str(k):"" if i in rejected else "التوازن الحراري"
@@ -281,6 +299,7 @@ with tempfile.TemporaryDirectory() as d:
     assert {int(k) for k,p in retained.items() if p["text"]}==set(range(1,37))-{9,13}
     assert list(ns["perform_translation"](job,"pdf"))==[36]
     assert calls==[None,missing,(9,13),(9,13)],calls
+    assert len(repair_reasons)==3
     assert len(list(d.glob("translation-elements-repair-*.json")))==3
     assert (d/"translation-html.pdf").is_file() and not (d/"translation-elements.json").exists()
 print("A4_REPAIR_RETAINS_34_OF_36_PAGES_PASS")

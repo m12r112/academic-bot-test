@@ -289,7 +289,7 @@ def document_response_schema(source, pages=None):
     return obj({"pages":mapping(page)},("pages",))
 
 
-def model_request(j, contents, mode, count, source_page=None, *, ocr_pages=None, repair_pages=None, repair_elements=None, raw_document=False):
+def model_request(j, contents, mode, count, source_page=None, *, ocr_pages=None, repair_pages=None, repair_elements=None, repair_reasons=None, raw_document=False):
     from gemini_service import check_cancelled,job_sleep,stop_requested
     check_cancelled(j)
     j.pop("model_result",None)
@@ -334,7 +334,7 @@ def model_request(j, contents, mode, count, source_page=None, *, ocr_pages=None,
                                       document_translation_prompt, document_reply_html)
         with pdf.open(stream=contents,filetype="pdf") as source:
             document_json=use_document_json(source) or bool(j.get("pages",(0,[]))[1])
-            instruction=(document_translation_prompt(source,repair_pages,repair_elements) if document_json
+            instruction=(document_translation_prompt(source,repair_pages,repair_elements,repair_reasons) if document_json
                          else preservation_prompt(source,count,all_pages=True))
             if document_json and model=="gemini-helium":
                 response_options={"response_format":{"type":"text","mime_type":"application/json",
@@ -959,7 +959,8 @@ def perform_mixed_element_translation(j,source,destination):
             j["failure_phase"]="gemini_translation"
             kwargs={"raw_document":True}
             if scope is not None:
-                kwargs.update(repair_pages=tuple(map(int,scope)),repair_elements=scope)
+                kwargs.update(repair_pages=tuple(map(int,scope)),repair_elements=scope,
+                              repair_reasons=state.missing_reasons())
             try:
                 raw=model_request(j,contents,"translate",count,**kwargs)
                 partial=False
