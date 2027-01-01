@@ -1,6 +1,7 @@
 import ast, os, re, tempfile
 from pathlib import Path
 import pymupdf as pdf
+from pdf_preservation import _document_blocks, _immutable
 from ocr_html_chromium import render, END
 from docx import Document
 from office_intake import validate_ooxml, export_pdf
@@ -226,6 +227,50 @@ from token_usage import record_usage
 import csv, json, re
 bot_tree=ast.parse(Path("bot.py").read_text(encoding="utf-8"))
 funcs={n.name:n for n in bot_tree.body if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef))}
+import hashlib
+from html_pilot import PilotFailure
+# A 36-page mixed order: retain accepted page sections after a failed correction,
+# and resume with only the two still-rejected original page IDs.
+with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    source=d/"source.pdf"
+    with pdf.open() as doc:
+        for i in range(1,37):doc.new_page().insert_text((72,240),f"Thermal equilibrium lecture {i}")
+        doc.set_metadata({"keywords":"academic-ocr-rebuilt:1,2,3"})
+        doc.save(source)
+    (d/"prepared.pdf").write_bytes(source.read_bytes())
+    job={"id":"scope36","mode":"translate","pages":(36,[0,1,2]),"dir":d,"file":source}
+    calls=[]
+    missing=(3,5,8,9,13)
+    def mock_request(j, contents, mode, count, **kwargs):
+        scope=kwargs.get("repair_pages")
+        calls.append(scope)
+        rejected=missing if scope is None else (9,13) if len(calls)<=3 else ()
+        with pdf.open(stream=contents,filetype="pdf") as doc:
+            payload={"pages":{str(i):{"text":{str(k):"" if i in rejected else "التوازن الحراري"
+                       for k,(_,_,t) in enumerate(_document_blocks(doc[i-1]),1) if not _immutable(t)},
+                       "figures":{},"missed_figures":[]} for i in (scope or range(1,37))}}
+            assert kwargs.get("raw_document") is True
+            return json.dumps(payload,ensure_ascii=False)
+    ns={"json":json,"re":re,"pdf":pdf,"hashlib":hashlib,"model_request":mock_request}
+    selected=[funcs[name] for name in ("recover_translation_pages","perform_mixed_element_translation","perform_translation")]
+    selected.append(next(v for v in bot_tree.body if isinstance(v,ast.ClassDef) and v.name=="ModelIncomplete"))
+    exec(compile(ast.Module(body=selected,type_ignores=[]),"scope36","exec"),ns)
+    try:
+        list(ns["perform_translation"](job,"pdf"))
+    except PilotFailure as e:
+        assert str(e)=="content_missing" and tuple(e.pages)==(9,13),str(e)
+    else:
+        raise AssertionError("Incomplete translation was accepted")
+    checkpoint=json.loads((d/"translation-elements.json").read_text(encoding="utf-8"))
+    retained=json.loads(checkpoint["response"])["pages"]
+    assert {int(k) for k,p in retained.items() if p["text"]}==set(range(1,37))-{9,13}
+    assert list(ns["perform_translation"](job,"pdf"))==[36]
+    assert calls==[None,missing,(9,13),(9,13)],calls
+    assert len(list(d.glob("translation-elements-repair-*.json")))==3
+    assert (d/"translation-html.pdf").is_file() and not (d/"translation-elements.json").exists()
+print("A4_REPAIR_RETAINS_34_OF_36_PAGES_PASS")
+
 process=funcs["process"]
 assert any(isinstance(k,ast.keyword) and k.arg=="caption"
            and isinstance(k.value,ast.Call) and isinstance(k.value.func,ast.Name)
@@ -297,7 +342,6 @@ from token_usage import LEGACY_FIELDS
 from gemini_service import call_with_service_retry as probe_retry
 class Probe503(Exception):
     code=503
-from pdf_preservation import _document_blocks, _immutable
 with tempfile.TemporaryDirectory() as d:
     d=Path(d)
     source=pdf.open()
@@ -1998,47 +2042,7 @@ with tempfile.TemporaryDirectory() as d:
 print("UNLIMITED_LOCAL_PAGE_COUNT_PASS")
 
 
-# A 36-page mixed order: retain accepted page sections after a failed correction,
-# and resume with only the two still-rejected original page IDs.
-with tempfile.TemporaryDirectory() as d:
-    d=Path(d)
-    source=d/"source.pdf"
-    with pdf.open() as doc:
-        for i in range(1,37):doc.new_page().insert_text((72,240),f"Thermal equilibrium lecture {i}")
-        doc.set_metadata({"keywords":"academic-ocr-rebuilt:1,2,3"})
-        doc.save(source)
-    (d/"prepared.pdf").write_bytes(source.read_bytes())
-    job={"id":"scope36","mode":"translate","pages":(36,[0,1,2]),"dir":d,"file":source}
-    calls=[]
-    missing=(3,5,8,9,13)
-    def mock_request(j, contents, mode, count, **kwargs):
-        scope=kwargs.get("repair_pages")
-        calls.append(scope)
-        rejected=missing if scope is None else (9,13) if len(calls)<=3 else ()
-        with pdf.open(stream=contents,filetype="pdf") as doc:
-            payload={"pages":{str(i):{"text":{str(k):"" if i in rejected else "التوازن الحراري"
-                       for k,(_,_,t) in enumerate(_document_blocks(doc[i-1]),1) if not _immutable(t)},
-                       "figures":{}} for i in (scope or range(1,37))}}
-            assert kwargs.get("raw_document") is True
-            return json.dumps(payload,ensure_ascii=False)
-    ns={"json":json,"re":re,"pdf":pdf,"hashlib":hashlib,"model_request":mock_request}
-    selected=[funcs[name] for name in ("recover_translation_pages","perform_mixed_element_translation","perform_translation")]
-    selected.append(next(v for v in bot_tree.body if isinstance(v,ast.ClassDef) and v.name=="ModelIncomplete"))
-    exec(compile(ast.Module(body=selected,type_ignores=[]),"scope36","exec"),ns)
-    try:
-        list(ns["perform_translation"](job,"pdf"))
-    except PilotFailure as e:
-        assert str(e)=="content_missing" and tuple(e.pages)==(9,13),str(e)
-    else:
-        raise AssertionError("Incomplete translation was accepted")
-    checkpoint=json.loads((d/"translation-elements.json").read_text(encoding="utf-8"))
-    retained=json.loads(checkpoint["response"])["pages"]
-    assert {int(k) for k,p in retained.items() if p["text"]}==set(range(1,37))-{9,13}
-    assert list(ns["perform_translation"](job,"pdf"))==[36]
-    assert calls==[None,missing,(9,13),(9,13)],calls
-    assert len(list(d.glob("translation-elements-repair-*.json")))==3
-    assert (d/"translation-html.pdf").is_file() and not (d/"translation-elements.json").exists()
-print("A4_REPAIR_RETAINS_34_OF_36_PAGES_PASS")
+
 
 # Mixed cost report: per scanned page, including two OCR replies, not per whole PDF.
 with tempfile.TemporaryDirectory() as d:
