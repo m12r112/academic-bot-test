@@ -225,6 +225,22 @@ def _native_badges(page):
     return result
 
 
+def _unique_figure_regions(regions,vectors=()):
+    """Collapse near-identical PDF layers while retaining distinct inset figures."""
+    vector_keys={tuple(r) for r in vectors}
+    kept=[]
+    for r in sorted(regions,key=lambda r:(tuple(r) not in vector_keys,-r.get_area())):
+        if r.is_empty:
+            continue
+        if any(min(r.get_area(),q.get_area())>=.75*max(r.get_area(),q.get_area())
+               and (r&q).get_area()>=.98*min(r.get_area(),q.get_area())
+               and max(abs(a-b) for a,b in zip(r,q))<=8
+               for q in kept):
+            continue
+        kept.append(r)
+    return sorted(kept,key=lambda r:(round(r.y0/12),r.x0,r.y0))
+
+
 def _document_figures(doc):
     """Exclude verified text backplates from the real diagram index."""
     figures=source_figures(doc)
@@ -262,6 +278,10 @@ def _document_figures(doc):
                              if q.contains(r) and all(abs(a-b)<=5 for a,b in zip(q,r))),r) for r in remaining]
             remaining=[r for r in remaining if not any((r&q).get_area()>=.96*r.get_area() for q in vectors)]
             remaining=sorted([*remaining,*vectors],key=lambda r:(round(r.y0/12),r.x0,r.y0))
+        # Raster images, their border strokes and vector frames can all describe
+        # the same source figure, including on ordinary native PDF pages.
+        # Normalize before assigning IDs so validation and rendering agree.
+        remaining=_unique_figure_regions(remaining,vectors)
         if remaining:
             figures[i]=remaining
         else:

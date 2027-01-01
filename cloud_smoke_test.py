@@ -2469,3 +2469,47 @@ with pdf.open() as d:
     # Normal safe-placement route must still render.
     assert _localized_crop(pix,json.dumps(rows,ensure_ascii=False))
 print("FIGURE_LOCAL_LAYOUT_RESCUE_AND_PRECISE_GLYPH_REASON_PASS")
+#
+# Nested raster layers and their matching frames must share one figure ID.
+def test_duplicate_figure_regions():
+    from pdf_preservation import _unique_figure_regions
+    outer=pdf.Rect(100,100,490,240)
+    inner=pdf.Rect(103,103,484,234)
+    inset=pdf.Rect(120,110,210,150)
+    other=pdf.Rect(100,270,490,410)
+    assert _unique_figure_regions([inner,other,outer,inset])==[outer,inset,other]
+    assert _unique_figure_regions([inner,outer,other],vectors=[inner])==[inner,other]
+    assert _unique_figure_regions([outer,outer,other])==[outer,other]
+    # Adjacent and materially different figures must remain separate.
+    assert len(_unique_figure_regions([outer,pdf.Rect(105,105,480,220)]))==2
+
+test_duplicate_figure_regions()
+print("PDF_DUPLICATE_FIGURE_REGIONS_PASS")
+
+def test_layered_figure_pagination():
+    import json
+    import pdf_preservation as m
+    with tempfile.TemporaryDirectory() as td, pdf.open() as art, pdf.open() as source:
+        folder=Path(td)
+        graphic=art.new_page(width=390,height=130)
+        graphic.draw_line((10,20),(380,110),color=(0,0,0),width=2)
+        pixels=graphic.get_pixmap()
+        page=source.new_page(width=595,height=842)
+        page.insert_text((80,100),"Here is the reaction mechanism",fontsize=14)
+        page.insert_image(pdf.Rect(100,150,490,280),pixmap=pixels,keep_proportion=False)
+        page.insert_image(pdf.Rect(103,153,484,274),pixmap=pixels,keep_proportion=False)
+        page.insert_text((80,320),"The reaction forms a transition state.",fontsize=14)
+        assert len(m.source_figures(source)[1])==2
+        assert len(m._document_figures(source)[1])==1
+        values={str(i):"هذه آلية التفاعل وتتكون الحالة الانتقالية عند اجتماع المواد المتفاعلة."
+                for i,(_,_,t) in enumerate(m._document_layout(page)[2],1) if not m._verbatim_source(t)}
+        raw=m.document_reply_html(json.dumps({"pages":{"1":{"text":values,"figures":{}}}},
+                                             ensure_ascii=False),source)
+        source.save(folder/"source.pdf")
+        m.render_preserved_translation(raw,folder/"source.pdf",folder/"out.pdf",1,strict_pairs=True)
+        with pdf.open(folder/"out.pdf") as result:
+            assert len(result)==1
+            assert any("\u0621"<=c<="\u064a" or "\ufe70"<=c<="\ufeff" for c in result[0].get_text())
+
+test_layered_figure_pagination()
+print("PDF_LAYERED_FIGURE_PAGINATION_PASS")
