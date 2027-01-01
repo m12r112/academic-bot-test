@@ -11,7 +11,7 @@ def test_academic_figure_contract():
     import json
     import pdf_preservation as m
     from figure_contract import (figure_table_png, legacy_figure_table_png, identifiers_preserved, safe_missed_box,
-                                 valid_terms)
+                                 missing_identifiers, valid_terms)
     assert identifiers_preserved("Compare 2-Hexene, IL-6 and Eq. 3-2",
                                  "قارن 2-Hexene و IL-6 و Eq. 3-2")
     assert identifiers_preserved("2-Hexene and 2,3-Dimethylbutane",
@@ -22,11 +22,18 @@ def test_academic_figure_contract():
     assert identifiers_preserved("2-Hexene","2 - هكسين")
     assert identifiers_preserved("2-Hexene","2-\u200fهكسين")
     assert identifiers_preserved("IL-6 and Eq. 3-2","IL-\u200f6 و Eq. 3-\u200f2")
+    assert identifiers_preserved("a 3-dimensional model","نموذج ثلاثي الأبعاد")
+    assert identifiers_preserved("a 5-membered ring and a 2-fold increase","حلقة خماسية وزيادة بمقدار الضعف")
+    assert identifiers_preserved("2-butanol","و2-بيوتانول")
+    assert not identifiers_preserved("2-butanol","بيوتانول")
+    assert missing_identifiers("IL-6 level","المستوى")==["IL-6"]
     assert not identifiers_preserved("2-Hexene","3-هكسين")
     assert not identifiers_preserved("Compare IL-6","قارن IL-7")
     assert not identifiers_preserved("Eq. 3-2","المعادلة ٣-٢")
     assert not valid_terms([{"original":"Intensity","text":"الشدة □"}])
     assert not valid_terms([{"original":"Intensity","text":"الشدة\x01"}])
+    assert valid_terms([{"original":"DNA","text":"DNA"}])
+    assert not valid_terms([{"original":"Nucleus","text":"Nucleus"}])
     assert m._glyph_reason("نص □") and m._glyph_reason("نص \ufffd")
     with pdf.open() as src:
         p=src.new_page(width=595,height=842)

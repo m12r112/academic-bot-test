@@ -15,25 +15,34 @@ _IDENTIFIER = re.compile(
 _DIGIT_TRANSLATION=str.maketrans(
     "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 _DASH_TRANSLATION=str.maketrans({ord(c):"-" for c in "‐‑‒–—−﹣－"})
+_QUANTITY=re.compile(r"\d+-(?:dimensional|membered|fold|step|stage|phase|part|way|year|day|hour)s?",re.I)
 
 
 def identifiers_preserved(original, translated):
-    """Preserve locants across Arabic numeral and dash typography variants."""
+    """Preserve scientific identifiers while allowing ordinary quantity words."""
+    return not missing_identifiers(original,translated)
+
+
+def missing_identifiers(original, translated):
+    """Return source identifiers absent from normalized translated text."""
+    if not isinstance(translated,str):
+        return [m.group(0) for m in _IDENTIFIER.finditer(original)]
     normalized="".join(c for c in translated if category(c)!="Cf")
     normalized=normalized.translate(_DIGIT_TRANSLATION).translate(_DASH_TRANSLATION).replace("،",",")
+    missing=[]
     for match in _IDENTIFIER.finditer(original):
         token=match.group(0)
         if match.group("locant"):
-            if token in normalized:
+            if token in normalized or _QUANTITY.fullmatch(token):
                 continue
             numbers=match.group("locant")[:-1].split(",")
             prefix=r"\s*,\s*".join(map(re.escape,numbers))+r"\s*-\s*(?=[\u0621-\u064a])"
-            if re.search(r"(?<![\w])"+prefix,normalized):
+            if re.search(r"(?<![0-9A-Za-z_])"+prefix,normalized):
                 continue
-            return False
+            missing.append(token)
         elif token not in normalized:
-            return False
-    return True
+            missing.append(token)
+    return missing
 
 
 def valid_text(text, *, arabic=False):
@@ -44,9 +53,16 @@ def valid_text(text, *, arabic=False):
     return not unsupported_glyphs(text) and (not arabic or bool(re.search(r"[\u0621-\u064a]",text)))
 
 
+def _kept_symbol(original,text):
+    if not isinstance(original,str) or not isinstance(text,str) or original!=text or len(text)>12:
+        return False
+    return bool(re.fullmatch(r"[A-Z][A-Z0-9]{1,11}|(?:[A-Z][a-z]?\d*){1,8}|[A-Z]\d*(?:[=+\-][A-Z]\d*)+",text))
+
+
 def valid_terms(rows):
     return (isinstance(rows,list) and len(rows)<=40 and all(
-        isinstance(r,dict) and valid_text(r.get("original")) and valid_text(r.get("text"),arabic=True)
+        isinstance(r,dict) and valid_text(r.get("original"))
+        and valid_text(r.get("text"),arabic=not _kept_symbol(r.get("original"),r.get("text")))
         and identifiers_preserved(r["original"],r["text"]) for r in rows))
 
 

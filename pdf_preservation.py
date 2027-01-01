@@ -14,7 +14,7 @@ from html_translation import (PRINT_STYLE, _parts, _part_html, _text,
 from html_pilot import MODEL_END, PilotFailure
 from documents import slide_layout, is_reconstructed_page, mixed_rebuilt
 from arabic_style import font_css, style_runs, block_style, style_css, styled_paragraph, unsupported_glyphs
-from figure_contract import (identifiers_preserved, valid_terms, safe_missed_box,
+from figure_contract import (identifiers_preserved, missing_identifiers, valid_terms, safe_missed_box,
                              figure_table_png, legacy_figure_table_png)
 
 ARABIC=re.compile(r"[\u0621-\u064a]")
@@ -1273,7 +1273,7 @@ class MixedElementState:
                 glyph_reason=_glyph_reason(t) if isinstance(t,str) else None
                 if (isinstance(t,str) and page in self.missed
                         and not identifiers_preserved(original,t)):
-                    glyph_reason="scientific_identifier_missing"
+                    glyph_reason="scientific_identifier_missing:"+",".join(missing_identifiers(original,t)[:4])
                 body=_text(escape(t)) if isinstance(t,str) else ""
                 # Same Arabic coverage test as the final pair validator.
                 if isinstance(t,str) and not glyph_reason and _translation_complete(body,original):
