@@ -2086,11 +2086,17 @@ def _native_document_flow(source):
         return False
     chrome=_running_chrome(source)
     size=tuple(source[0].rect)[2:]
-    if size[0]>=size[1] or mixed_rebuilt(source) or slide_layout(source):
+    if size[0]>=size[1] or slide_layout(source):
         return False
+    native_pages=0
     for page in source:
-        if (page.rotation or tuple(page.rect)[2:]!=size or is_reconstructed_page(page)):
+        if page.rotation or tuple(page.rect)[2:]!=size:
             return False
+        # Reconstructed OCR pages keep their own layout; they should not
+        # disable shared-sheet flow for otherwise compatible native pages.
+        if is_reconstructed_page(page):
+            continue
+        native_pages+=1
         if chrome and _chrome_clips(page,chrome) is None:
             return False
         # Full-page raster backgrounds and filled panels need their own layout.
@@ -2107,7 +2113,7 @@ def _native_document_flow(source):
                 if (min(a.y1,b.y1)-max(a.y0,b.y0)>.6*min(a.height,b.height)
                         and (a.x1+12<b.x0 or b.x1+12<a.x0)):
                     return False
-    return True
+    return native_pages>0
 
 
 def _detached_source_art(page,bands,figures):
@@ -2539,7 +2545,8 @@ def render_preserved_translation(raw,source_path,destination,count,*,original_pa
             base=original[i-1]
             if i<count and _blank_sheet(base) and any(not _blank_sheet(original[k]) for k in range(i,count)):
                 protected_blank.add(len(output))
-            compact=bool(native_flow or (strict_pairs and (_plain_badge_flow(source[i-1],figures.get(i,()))
+            compact=bool((native_flow and not is_reconstructed_page(source[i-1]))
+                         or (strict_pairs and (_plain_badge_flow(source[i-1],figures.get(i,()))
                          or _compact_figure_flow(source[i-1],figures.get(i,())))))
             if not compact:
                 flow.clear()
@@ -2581,7 +2588,6 @@ def render_preserved_translation(raw,source_path,destination,count,*,original_pa
                     continue
             tail_safe=(strict_pairs and not base.rotation and base.rect.width<base.rect.height
                        and not is_reconstructed_page(source[i-1])
-                       and (not mixed_rebuilt(source) or _framed_vector_regions(source[i-1]))
                        and not any(zone=="bottom" for zone,_ in _running_chrome(source)))
             if strict_pairs and _paired_continuation(output,source,source[i-1],part,archive,
                     lambda fragment: _part_html(fragment,source,i,archive,registered,figures),

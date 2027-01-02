@@ -175,6 +175,36 @@ def test_running_chrome_flow_and_sparse_gate():
             text=out[0].get_text()
             assert text.count("Course header")==1 and text.count("Course footer")==1
             assert all(f"observation number {n}" in text for n in (1,2,3))
+    # One rebuilt OCR page keeps its own sheet without disabling native flow
+    # for compatible pages on either side.
+    with tempfile.TemporaryDirectory() as td, pdf.open() as src:
+        folder=Path(td)
+        for n in range(4):
+            page=src.new_page(width=595,height=842)
+            if n==1:
+                for row,y in enumerate((90,190,290,390,490,590),1):
+                    page.insert_text((70,y),f"OCR rebuilt lesson paragraph {row}.",fontsize=12)
+            else:
+                page.insert_text((70,300),f"Native lesson {n+1} remains in reading order.",fontsize=14)
+        src.set_metadata({"keywords":"academic-ocr-rebuilt:2"})
+        assert m._native_document_flow(src)
+        pages={}
+        for i,page in enumerate(src,1):
+            texts={str(j):"هذه فقرة مترجمة توضح المحتوى العلمي وتحافظ على ترتيب الصفحة." for j,(_,_,t) in
+                   enumerate(m._document_layout(page)[2],1) if not m._verbatim_source(t)}
+            pages[str(i)]={"text":texts,"figures":{},"missed_figures":[]}
+        raw=m.document_reply_html(json.dumps({"pages":pages},ensure_ascii=False),src,require_figure_manifest=True)
+        src.save(folder/"mixed-source.pdf")
+        m.render_preserved_translation(raw,folder/"mixed-source.pdf",folder/"mixed-out.pdf",4,strict_pairs=True)
+        with pdf.open(folder/"mixed-out.pdf") as out:
+            assert len(out)==3,len(out)
+            assert "Native lesson 1" in out[0].get_text()
+            assert "OCR rebuilt lesson paragraph 1" in out[1].get_text()
+            assert "Native lesson 3" in out[2].get_text() and "Native lesson 4" in out[2].get_text()
+    with pdf.open() as src:
+        for _ in range(2):src.new_page(width=595,height=842).insert_text((70,300),"Rebuilt page",fontsize=12)
+        src.set_metadata({"keywords":"academic-ocr-rebuilt:1,2"})
+        assert not m._native_document_flow(src)
     with pdf.open() as src,pdf.open() as out:
         src.new_page(width=595,height=842).insert_text((70,300),"Original content")
         for n in range(3):
@@ -264,7 +294,7 @@ with tempfile.TemporaryDirectory() as d:
     source=d/"source.pdf"
     with pdf.open() as doc:
         for i in range(1,37):doc.new_page().insert_text((72,240),f"Thermal equilibrium lecture {i}")
-        doc.set_metadata({"keywords":"academic-ocr-rebuilt:1,2,3"})
+        doc.set_metadata({"keywords":"academic-ocr-rebuilt:1"})
         doc.save(source)
     (d/"prepared.pdf").write_bytes(source.read_bytes())
     job={"id":"scope36","mode":"translate","pages":(36,[0,1,2]),"dir":d,"file":source}
